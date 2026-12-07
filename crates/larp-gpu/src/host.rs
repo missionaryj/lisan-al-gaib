@@ -14142,6 +14142,12 @@ impl Host {
         crate::made::at("card buffer", size);
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
+        // 64 to 512 KiB: placed in a zeroed heap, where committed it would
+        // take 256 or 512 KiB of the card's memory (`crate::heaps::zeroed_buffer`).
+        if let Some(b) = crate::heaps::zeroed_buffer(&self.device, pool, size) {
+            note_buffer("unordered access, placed zeroed", &b, size);
+            return Some(b);
+        }
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_DEFAULT,
             ..Default::default()

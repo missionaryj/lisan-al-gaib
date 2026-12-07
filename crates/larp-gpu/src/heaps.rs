@@ -78,17 +78,27 @@ pub(crate) enum Kind {
     /// System memory the CPU maps (write-back) and shaders read and write
     /// (`Host::shared_buffer`'s).
     Shared = 3,
+    /// The card's memory the CPU can also write (a GPU upload heap, with
+    /// resizable BAR): pieces for buffers that must start zeroed
+    /// ([`zeroed_buffer`]), cleared through the heap's mapping as they are
+    /// taken.
+    Zeroed = 4,
 }
+
+const KINDS: usize = 5;
 
 impl Kind {
     /// Where its heaps lie, for `crate::hostmem`.
     fn place(self) -> crate::hostmem::Place {
-        if self == Kind::Card { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc }
+        if matches!(self, Kind::Card | Kind::Zeroed) { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc }
     }
 }
 
 struct Heap {
     heap: ID3D12Heap,
+    /// [`Kind::Zeroed`]: a buffer over the whole heap, mapped for writing,
+    /// that pieces are cleared through; nothing on the card uses it.
+    span: Option<(ID3D12Resource, *mut u8)>,
     /// Free pieces: offset to length, none touching another.
     free: BTreeMap<u64, u64>,
     /// Their bytes.
@@ -111,7 +121,8 @@ struct Pool {
 // SAFETY: D3D12 heaps are free-threaded.
 unsafe impl Send for Pool {}
 
-static POOLS: Mutex<[Pool; 4]> = Mutex::new([
+static POOLS: Mutex<[Pool; KINDS]> = Mutex::new([
+    Pool { heaps: Vec::new(), refused: false },
     Pool { heaps: Vec::new(), refused: false },
     Pool { heaps: Vec::new(), refused: false },
     Pool { heaps: Vec::new(), refused: false },
@@ -122,7 +133,7 @@ static POOLS: Mutex<[Pool; 4]> = Mutex::new([
 /// private data), heaps released.
 static COUNT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
-fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
+fn pools() -> std::sync::MutexGuard<'static, [Pool; KINDS]> {
     POOLS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -141,6 +152,14 @@ fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
 /// that empties goes by the rule for empty heaps, as any other.
 #[track_caller]
 fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
+    let (heap, number, at, _) = take_mapped(device, kind, len)?;
+    Some((heap, number, at))
+}
+
+/// As [`take`], with the piece's address in the heap's mapping for a
+/// [`Kind::Zeroed`] heap.
+#[track_caller]
+fn take_mapped(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64, Option<*mut u8>)> {
     {
         let mut pools = pools();
         let pool = &mut pools[kind as usize];
@@ -162,7 +181,9 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
                 h.free.insert(at + len, n - len);
             }
             h.free_bytes -= len;
-            return Some((h.heap.clone(), i, at));
+            // SAFETY: inside the heap's mapping.
+            let data = h.span.as_ref().map(|&(_, d)| unsafe { d.add(at as usize) });
+            return Some((h.heap.clone(), i, at, data));
         }
         if pool.refused {
             return None;
@@ -180,6 +201,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
                 MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
                 ..Default::default()
             },
+            Kind::Zeroed => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() },
         },
         Alignment: 0,
         Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
@@ -202,11 +224,28 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         crate::vramtrace::counted(HEAP);
     }
     crate::host::name(&heap, || "a heap of placed buffers".into());
+    let span = if kind == Kind::Zeroed {
+        let Some(span) = span_of(device, &heap) else {
+            let mut pools = pools();
+            let pool = &mut pools[kind as usize];
+            if !pool.refused {
+                pool.refused = true;
+                tracing::warn!("zeroed placed buffers: a heap could not be mapped: committed from now on");
+            }
+            drop(pools);
+            crate::hostmem::heap_of_pieces_gone(kind.place(), HEAP);
+            return None;
+        };
+        Some(span)
+    } else {
+        None
+    };
+    let data = span.as_ref().map(|&(_, d)| d);
     let mut free = BTreeMap::new();
     if HEAP > len {
         free.insert(len, HEAP - len);
     }
-    let made = Heap { heap: heap.clone(), free, free_bytes: HEAP - len };
+    let made = Heap { heap: heap.clone(), span, free, free_bytes: HEAP - len };
     let mut pools = pools();
     let pool = &mut pools[kind as usize];
     let number = match pool.heaps.iter().position(Option::is_none) {
@@ -219,7 +258,32 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             pool.heaps.len() - 1
         }
     };
-    Some((heap, number, 0))
+    Some((heap, number, 0, data))
+}
+
+/// A buffer over the whole of `heap` (a GPU upload heap), mapped for
+/// writing: what [`Kind::Zeroed`] pieces are cleared through.
+fn span_of(device: &ID3D12Device, heap: &ID3D12Heap) -> Option<(ID3D12Resource, *mut u8)> {
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: HEAP,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        ..Default::default()
+    };
+    let mut made: Option<ID3D12Resource> = None;
+    let mut data = std::ptr::null_mut();
+    // SAFETY: a heap of ours; the buffer is only mapped, never used on the card.
+    unsafe {
+        device.CreatePlacedResource(heap, 0, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut made).ok()?;
+        let span = made?;
+        // An empty read range: the CPU only writes through it.
+        span.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }), Some(&mut data)).ok()?;
+        (!data.is_null()).then_some((span, data.cast()))
+    }
 }
 
 /// Gives a placed buffer's piece back ([`put_back`]), counted.
@@ -258,7 +322,11 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
     };
     // Dropped outside the lock: the host's release of the heap.
     if let Some(h) = released {
-        let place = if kind == Kind::Card as usize { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
+        let place = if kind == Kind::Card as usize || kind == Kind::Zeroed as usize {
+            crate::hostmem::Place::Card
+        } else {
+            crate::hostmem::Place::Pc
+        };
         crate::hostmem::heap_of_pieces_gone(place, HEAP);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
         drop(h);
@@ -345,6 +413,24 @@ pub(crate) fn buffer(
         return None;
     }
     let (heap, number, at) = take(device, kind, len)?;
+    place_in(device, kind, pool, size, len, heap, number, at, state, flags)
+}
+
+/// Places a buffer of `size` in the piece `at`, `len` long, of heap `number`
+/// of `kind`, with its [`Piece`]; the piece is given back where it cannot be.
+#[allow(clippy::too_many_arguments)]
+fn place_in(
+    device: &ID3D12Device,
+    kind: Kind,
+    pool: crate::hostmem::Pool,
+    size: u64,
+    len: u64,
+    heap: ID3D12Heap,
+    number: usize,
+    at: u64,
+    state: D3D12_RESOURCE_STATES,
+    flags: D3D12_RESOURCE_FLAGS,
+) -> Option<ID3D12Resource> {
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
         Width: size.max(1),
@@ -397,6 +483,57 @@ pub(crate) fn buffer(
     crate::hostmem::piece(pool, kind.place(), len);
     COUNT[0].fetch_add(1, Ordering::Relaxed);
     Some(buffer)
+}
+
+/// The sizes [`zeroed_buffer`] takes: on an RX 7700 XT the driver gives a
+/// committed buffer of over 60 and up to 256 KiB 256 KiB of the card's
+/// memory, and one up to 512 KiB 512 (`crate::vramtrace`'s test); placed,
+/// it takes its size on 64 KiB. Larger ones cost their size committed.
+const ZEROED_MOST: u64 = 512 << 10;
+
+/// A buffer of `size` bytes in the card's memory for `pool`, unordered
+/// access, starting in the common state and zeroed as a committed one is:
+/// placed in a [`Kind::Zeroed`] heap, its piece cleared through the heap's
+/// mapping before it is placed. `None` outside [`ZEROED_MOST`], where the
+/// host has no GPU upload heaps or none can be made (the caller makes a
+/// committed one). Its piece was a buffer's that the host destroyed, so no
+/// submission uses it; a later one sees the cleared bytes
+/// (`ExecuteCommandLists` orders what the CPU wrote before it).
+#[track_caller]
+pub(crate) fn zeroed_buffer(device: &ID3D12Device, pool: crate::hostmem::Pool, size: u64) -> Option<ID3D12Resource> {
+    let len = size.max(1).next_multiple_of(STEP);
+    if len > ZEROED_MOST || !zeroed_on(device) {
+        return None;
+    }
+    let (heap, number, at, data) = take_mapped(device, Kind::Zeroed, len)?;
+    let Some(data) = data else {
+        give(Kind::Zeroed as usize, number, at, len);
+        return None;
+    };
+    // SAFETY: the piece's bytes in the heap's mapping, ours alone now.
+    unsafe { std::ptr::write_bytes(data, 0, len as usize) };
+    // The write-combined stores done before the buffer is handed out.
+    std::sync::atomic::fence(Ordering::SeqCst);
+    place_in(device, Kind::Zeroed, pool, size, len, heap, number, at, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+}
+
+/// Whether [`zeroed_buffer`] places: the host has GPU upload heaps, and
+/// `LARP_ZEROED_HEAPS` is not `0`.
+fn zeroed_on(device: &ID3D12Device) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        if std::env::var("LARP_ZEROED_HEAPS").is_ok_and(|v| v.trim() == "0") {
+            return false;
+        }
+        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
+        // SAFETY: a plain query into a struct of its size.
+        let asked = unsafe {
+            device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS16, (&raw mut options).cast(), size_of_val(&options) as u32)
+        };
+        let on = asked.is_ok() && options.GPUUploadHeapSupported.as_bool();
+        tracing::info!(on, "zeroed placed buffers (LARP_ZEROED_HEAPS): buffers of 64 to 512 KiB that start zeroed are placed in GPU upload heaps");
+        on
+    })
 }
 
 /// A piece of a heap of ours with no buffer placed in it: memory that tiles of a reserved

@@ -196,3 +196,141 @@ pub(crate) fn second() {
         if over.is_empty() { "none".to_string() } else { over.join(", ") }
     );
 }
+
+#[cfg(test)]
+mod tests {
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+    use windows::Win32::Graphics::Dxgi::*;
+    use windows::core::Interface;
+
+    /// What the card's memory in use grows by for committed buffers of
+    /// each size, per buffer (run by hand: `-- --ignored --nocapture`).
+    #[test]
+    #[ignore]
+    fn committed_buffer_rounding() {
+        // SAFETY: plain DXGI and D3D12 calls on objects made here.
+        unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).expect("factory");
+            let adapter: IDXGIAdapter3 = factory.EnumAdapters1(0).expect("adapter").cast().expect("adapter3");
+            let mut device: Option<ID3D12Device> = None;
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).expect("device");
+            let device = device.expect("device");
+            let usage = || {
+                let mut i = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+                adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut i).expect("query");
+                i.CurrentUsage as i64
+            };
+            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            const N: i64 = 64;
+            for kib in [4u64, 60, 64, 100, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096, 8192] {
+                let desc = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    Width: kib << 10,
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                    ..Default::default()
+                };
+                let before = usage();
+                let mut kept = Vec::new();
+                for _ in 0..N {
+                    let mut b: Option<ID3D12Resource> = None;
+                    device
+                        .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut b)
+                        .expect("buffer");
+                    kept.push(b);
+                }
+                let each = (usage() - before) / N;
+                println!(
+                    "committed {:>5} KiB: {:>6} KiB each on the card ({:+} KiB over its 64 KiB-rounded size)",
+                    kib,
+                    each >> 10,
+                    (each >> 10) - (kib.next_multiple_of(64) as i64)
+                );
+                drop(kept);
+            }
+            let before = usage();
+            let mut h: Option<ID3D12Heap> = None;
+            device
+                .CreateHeap(
+                    &D3D12_HEAP_DESC {
+                        SizeInBytes: 64 << 20,
+                        Properties: heap,
+                        Alignment: 0,
+                        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+                    },
+                    &mut h,
+                )
+                .expect("heap");
+            println!("heap of 64 MiB: {} KiB on the card", (usage() - before) >> 10);
+        }
+    }
+
+    /// Buffers of 64 to 256 KiB placed in a GPU upload heap, unordered
+    /// access, in the common state (as `crate::heaps::zeroed_buffer` makes
+    /// them): made, and what they take beyond the heap.
+    #[test]
+    #[ignore]
+    fn zeroed_heap_buffers() {
+        // SAFETY: plain DXGI and D3D12 calls on objects made here.
+        unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).expect("factory");
+            let adapter: IDXGIAdapter3 = factory.EnumAdapters1(0).expect("adapter").cast().expect("adapter3");
+            let mut device: Option<ID3D12Device> = None;
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).expect("device");
+            let device = device.expect("device");
+            let usage = || {
+                let mut i = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+                adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut i).expect("query");
+                i.CurrentUsage as i64
+            };
+            let props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() };
+            let before = usage();
+            let mut heap: Option<ID3D12Heap> = None;
+            device
+                .CreateHeap(&D3D12_HEAP_DESC { SizeInBytes: 64 << 20, Properties: props, Alignment: 0, Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS }, &mut heap)
+                .expect("gpu upload heap");
+            let heap = heap.expect("heap");
+            let after_heap = usage();
+            let desc = |w: u64, f| D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: w,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: f,
+                ..Default::default()
+            };
+            let mut span: Option<ID3D12Resource> = None;
+            device.CreatePlacedResource(&heap, 0, &desc(64 << 20, D3D12_RESOURCE_FLAG_NONE), D3D12_RESOURCE_STATE_COMMON, None, &mut span).expect("span");
+            let span = span.expect("span");
+            let mut data = std::ptr::null_mut();
+            span.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }), Some(&mut data)).expect("map");
+            std::ptr::write_bytes(data.cast::<u8>(), 0, 64 << 20);
+            let mut kept = Vec::new();
+            let mut at = 0u64;
+            for kib in [64u64, 128, 192, 256].iter().cycle().take(200) {
+                let len = kib << 10;
+                let mut b: Option<ID3D12Resource> = None;
+                device
+                    .CreatePlacedResource(&heap, at, &desc(len, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS), D3D12_RESOURCE_STATE_COMMON, None, &mut b)
+                    .expect("placed uav buffer in a gpu upload heap");
+                kept.push(b);
+                at += len;
+            }
+            println!(
+                "gpu upload heap 64 MiB: {} KiB; 200 placed buffers ({} KiB of them) took {} KiB more",
+                (after_heap - before) >> 10,
+                at >> 10,
+                (usage() - after_heap) >> 10
+            );
+        }
+    }
+}
