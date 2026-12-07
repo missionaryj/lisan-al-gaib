@@ -1962,6 +1962,22 @@ impl HostTexture {
         }
     }
 
+    /// The layout of flattened subresource `subresource` after the lists
+    /// submitted so far, or `None` if out of range for `self.shape`.
+    pub(crate) fn layout_of(&self, subresource: u32) -> Option<u32> {
+        let [mips, slices, planes] = self.shape;
+        let total = mips.checked_mul(slices)?.checked_mul(planes)?;
+        if subresource >= total {
+            return None;
+        }
+        let layouts = self.layouts.lock().unwrap_or_else(|e| e.into_inner());
+        if layouts.each.is_empty() {
+            Some(layouts.all)
+        } else {
+            layouts.each.get(subresource as usize).copied()
+        }
+    }
+
     /// Its mips, array slices and planes.
     pub(crate) fn shape(&self) -> [u32; 3] {
         self.shape
@@ -2275,7 +2291,7 @@ fn host_texture(
         let formats: Vec<windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT> =
             casts.iter().map(|&f| windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(f as i32)).collect();
         let mut texture: Option<ID3D12Resource> = None;
-        if let Some((pool_heap, offset)) = &in_pool {
+        if let Some((pool_heap, offset, generation)) = &in_pool {
             let _zone = larp_tracy::zone!("host texture: CreatePlacedResource2");
             // SAFETY: as the committed creation below, in a live heap at
             // an offset of its layout's.
@@ -2291,7 +2307,7 @@ fn host_texture(
                 )
             };
             match (made, texture.take()) {
-                (Ok(()), Some(t)) if crate::poolheap::hold(&t, pool_heap) => {
+                (Ok(()), Some(t)) if crate::poolheap::hold(&t, pool_heap, *generation) => {
                     pooled.set(true);
                     return Ok(Some(t));
                 }

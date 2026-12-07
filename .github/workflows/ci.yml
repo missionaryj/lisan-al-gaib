@@ -1,0 +1,60 @@
+# Build, clippy and the workspace tests on Windows, the only target (rust-toolchain.toml).
+#
+# - Toolchain: the one rust-toolchain.toml pins, installed explicitly (rustup no longer
+#   installs it implicitly in every version).
+# - dxc: apps/larp/build.rs compiles shaders/replace/ with the newest Windows Kits' dxc,
+#   which the windows-latest image ships (Visual Studio C++ tools and the Windows SDK).
+# - GPU tests: a runner has no graphics card; the tests that need a D3D12 device skip
+#   themselves when none is available (or run on WARP where they ask for it).
+# - Clippy warnings are shown, not fatal: the lints the workspace denies
+#   (Cargo.toml [workspace.lints]) already fail the build. Add `-- -D warnings` once
+#   the warnings are fixed.
+# - No rustfmt check yet: the sources do not follow rustfmt.toml's width today.
+name: CI
+
+on:
+  push:
+    branches: [main, "hotfix/**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  windows:
+    name: Build, clippy and tests (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Install the pinned toolchain (rust-toolchain.toml)
+        shell: pwsh
+        run: |
+          $channel = (Select-String -Path rust-toolchain.toml -Pattern '^channel\s*=\s*"(.+)"').Matches[0].Groups[1].Value
+          if (-not $channel) { throw "no channel in rust-toolchain.toml" }
+          rustup toolchain install $channel --profile minimal --component rustfmt --component clippy --target x86_64-pc-windows-msvc
+          rustup show active-toolchain
+          cargo --version
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked
+
+      - name: Build larp.exe (release)
+        run: cargo build --release --locked -p larp
+
+      - name: Tests (release, as the maintainers run them)
+        run: cargo test --release --workspace --locked

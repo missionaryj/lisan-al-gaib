@@ -1231,6 +1231,25 @@ impl HostHeap {
         self.kept.get(index as usize).is_some_and(|k| k.lock().unwrap_or_else(|e| e.into_inner()).is_some())
     }
 
+    /// Whether host slot `index` currently has a non-null made view recorded.
+    pub(crate) fn is_made(&self, index: u32) -> bool {
+        self.made
+            .get(index as usize)
+            .is_some_and(|k| k.load(std::sync::atomic::Ordering::Relaxed) != 0)
+    }
+
+    /// Whether title slot `index` is currently registered as a buffer slot.
+    pub(crate) fn is_buffer_slot(&self, index: u32) -> bool {
+        if self.sampler {
+            return false;
+        }
+        let word = (index as usize) >> 6;
+        let bit = 1u64 << (index & 63);
+        self.is_buffer
+            .get(word)
+            .is_some_and(|w| w.load(std::sync::atomic::Ordering::Relaxed) & bit != 0)
+    }
+
     /// Runs `f`, a write of a slot's record, under the lock every making
     /// holds over its read of the record and its judgement
     /// (`super::event_record`).
@@ -1246,6 +1265,34 @@ impl HostHeap {
             }
         };
         f()
+    }
+
+    /// Release only slots whose title resource is dead AND whose placed backing
+    /// belongs to a superseded reservation. A live title view must keep working.
+    pub(super) fn reclaim_pool_views(&self, before: u64, ended: Option<&[u32]>) -> usize {
+        use std::sync::atomic::Ordering::Relaxed;
+        let candidate = |key: u64| {
+            key != 0 && key != REMADE_AWAY && (key >> 32) as u32 >> super::KIND_SHIFT == 0
+                && ended.is_none_or(|entries| entries.binary_search(&(key as u32)).is_ok())
+        };
+        let mut reclaimed = 0;
+        for (index, made) in self.made.iter().enumerate() {
+            if !candidate(made.load(Relaxed)) {
+                continue;
+            }
+            self.apart(index as u32, || {
+                let key = made.load(Relaxed);
+                if candidate(key)
+                    && self.kept[index].lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+                        .and_then(crate::poolheap::generation).is_some_and(|generation| generation < before)
+                    && view_at(key as u32, (key >> 32) as u32).is_none()
+                {
+                    self.unmake(index as u32);
+                    reclaimed += 1;
+                }
+            });
+        }
+        reclaimed
     }
 
     /// Makes host slot `index` null again, as it is before its view is
@@ -1308,16 +1355,24 @@ impl HostHeap {
     }
 
     /// The title gave title slot `index` back to its view pool
-    /// (`super::view_slot_freed`): if the slot is among those holding
-    /// buffer views, the next [`HostHeap::buffer_changes`] gives it, as it
-    /// does a slot written, and whatever looks at it then finds no view
-    /// there. Counted.
-    pub(crate) fn buffer_slot_freed(&self, index: u32) {
+    /// (`super::view_slot_freed`): counted in `FREED_SLOTS`. When
+    /// `queue_change` is true (i.e. `slotfree` is not active) and the slot
+    /// holds a buffer view, the next [`HostHeap::buffer_changes`] gives it so
+    /// the pass over heap buffers clears it; when `queue_change` is false,
+    /// `slotfree` defers clearing until `view_slot_returning`.
+    pub(crate) fn buffer_slot_freed(&self, index: u32, queue_change: bool) {
         use std::sync::atomic::Ordering::Relaxed;
         FREED_SLOTS[0].fetch_add(1, Relaxed);
-        if self.buffers.lock().unwrap_or_else(|e| e.into_inner()).contains(&index) {
+        let in_buffers = if queue_change {
+            self.buffers.lock().unwrap_or_else(|e| e.into_inner()).contains(&index)
+        } else {
+            self.is_buffer_slot(index)
+        };
+        if in_buffers {
             FREED_SLOTS[1].fetch_add(1, Relaxed);
-            self.changed.lock().unwrap_or_else(|e| e.into_inner()).insert(index);
+            if queue_change {
+                self.changed.lock().unwrap_or_else(|e| e.into_inner()).insert(index);
+            }
         }
     }
 
@@ -1346,7 +1401,11 @@ impl HostHeap {
         // bits); readers of the stride mask them off. Written only where
         // the word changed (`LARP_OPT_VIEW_MIRROR`), marks included.
         let kind = view.map_or(0, view_kind);
-        let stride_val = stride.unwrap_or(0) | kind;
+        let stride_val = match (stride, view) {
+            (Some(s), _) => s | kind,
+            (None, Some(View::Constant(..))) => larp_shader::emit::SLOT_STRIDE_CBV,
+            _ => 0,
+        };
         if let Some((_, _, data)) = &self.strides
             && index < larp_shader::emit::SLOT_STRIDES_COUNT
         {
@@ -1440,12 +1499,37 @@ impl HostHeap {
         }
     }
 
-    /// Makes slot `index` read nothing: a null view, or a plain sampler.
-    pub(crate) fn make_null(&self, index: u32) {
-        if self.sampler {
+    /// Makes slot `index` read nothing: a null view matching the kind `was`
+    /// previously held (or a null buffer view when `was_buffer` is set), or a
+    /// plain sampler, keeping `null_kind` in sync with the written descriptor.
+    fn make_null_was(&self, index: u32, was: u64, was_buffer: bool) {
+        let kind = if self.sampler {
             self.null_sampler(index);
+            NULL_KIND_OTHER
+        } else if was != 0 && was != REMADE_AWAY {
+            match view_at(was as u32, (was >> 32) as u32) {
+                Some(old) => {
+                    null_for(&old, self.cpu(index));
+                    null_kind_for(&old)
+                }
+                None if was_buffer => {
+                    null_buffer_view(self.cpu(index));
+                    NULL_KIND_BUF_SRV
+                }
+                None => {
+                    null_view(self.cpu(index));
+                    NULL_KIND_DEFAULT_SRV
+                }
+            }
+        } else if was_buffer {
+            null_buffer_view(self.cpu(index));
+            NULL_KIND_BUF_SRV
         } else {
             null_view(self.cpu(index));
+            NULL_KIND_DEFAULT_SRV
+        };
+        if let Some(k) = self.null_kind.get(index as usize) {
+            k.store(kind, std::sync::atomic::Ordering::Relaxed);
         }
         self.set_shift(index, 0);
         #[cfg(feature = "diagnostics")]
@@ -1740,6 +1824,12 @@ impl HostHeap {
         if (again || prev_made != current) && crate::texevents::freed_held(handle, view.as_ref(), for_draw) {
             return view;
         }
+        // Keep freed buffer and non-registry slots showing their valid host
+        // descriptor, kept resource, and stride entry while waiting in
+        // `slotfree` for in-flight GPU submissions to finish.
+        if view.is_none() && crate::slotfree::waits(handle) {
+            return None;
+        }
         let Some(view) = view else {
             // Not a view of ours (never written, or of a resource the
             // title released): nothing to read.
@@ -1817,21 +1907,24 @@ impl HostHeap {
                         });
                     }
                 }
+                let was_buffer = self.is_buffer_slot(index);
                 self.made[index as usize].store(0, std::sync::atomic::Ordering::Relaxed);
-                self.null_kind[index as usize].store(
-                    if self.sampler { NULL_KIND_OTHER } else { NULL_KIND_DEFAULT_SRV },
-                    std::sync::atomic::Ordering::Relaxed,
-                );
-                self.make_null(index);
+                // Clear t255[index] before replacing the descriptor so a
+                // shader checking the stride table cannot race a null write.
                 self.note_buffer(index, None);
+                self.make_null_was(index, prev_made, was_buffer);
                 crate::texevents::not_shown(handle);
-            } else if for_draw {
-                // Left for later and stale since: out of the sets and the stride table.
-                self.note_buffer(index, None);
             } else {
-                // (A slot made null meanwhile whose record names no view now:
-                // a hold of it is over; the title's write ends it, not a bind.)
-                crate::texevents::not_held(handle);
+                if for_draw || by == By::Drain {
+                    // Left for later and stale since (or returning from
+                    // `slotfree`): out of the sets and the stride table.
+                    self.note_buffer(index, None);
+                }
+                if !for_draw {
+                    // (A slot made null meanwhile whose record names no view now:
+                    // a hold of it is over; the title's write ends it, not a bind.)
+                    crate::texevents::not_held(handle);
+                }
             }
             return None;
         };
@@ -1880,7 +1973,14 @@ impl HostHeap {
                     crate::texevents::not_shown(handle);
                 }
             }
-            self.note_buffer(index, Some(&view));
+            // Clear t255[index] before overwriting a slot with a non-buffer
+            // descriptor; for buffer and constant views, defer publishing a
+            // non-zero stride/sentinel until after the descriptor and shift
+            // are written below.
+            let publishes_stride = view_stride(&view).is_some() || matches!(view, View::Constant(..));
+            if !publishes_stride {
+                self.note_buffer(index, Some(&view));
+            }
             // A view of a texture object that has no host copy yet waits
             // for it, as buffer views wait for a draw: the slot is made
             // when the texture gets its copy (`super::make_waiting`), or
@@ -1998,6 +2098,13 @@ impl HostHeap {
             self.set_null_why(index, Some(crate::nullviews::last()).filter(|&w| w != crate::nullviews::NOT_FILLED).unwrap_or(0));
             if !skip_keep_none {
                 self.keep(index, kept.flatten());
+            }
+            if publishes_stride {
+                // Best-effort CPU/compiler ordering so the descriptor and shift
+                // writes are emitted ahead of the non-zero t255 entry (does not
+                // by itself strictly order write-combined visibility to the GPU).
+                std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::Release);
+                self.note_buffer(index, Some(&view));
             }
         }
         Some(view)
@@ -3945,6 +4052,35 @@ fn null_view_desc() -> D3D12_SHADER_RESOURCE_VIEW_DESC {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires a D3D12 device"]
+    fn a_released_view_stops_holding_a_superseded_pool() {
+        use windows::core::Interface;
+
+        let host = host().expect("a D3D12 device");
+        let mirror = HostHeap::new(false, 1).expect("a view heap");
+        let (buffer, heap) = host.uav_buffer_in_heap(crate::hostmem::Pool::AliasPool, 65536, 0)
+            .expect("a placed buffer");
+        assert!(crate::poolheap::hold(&buffer, &heap, 1));
+
+        // The title resource is only an identity in the view table.
+        let resource = buffer.as_raw() as usize;
+        let [entry, generation] = crate::descriptor::words_for(View::Shader(resource, None));
+        mirror.raw_at(0, &buffer, 0, 65536);
+        mirror.made[0].store(u64::from(generation) << 32 | u64::from(entry), std::sync::atomic::Ordering::Relaxed);
+        drop(buffer);
+        drop(heap);
+
+        assert_eq!(mirror.reclaim_pool_views(2, None), 0, "the title still owns the view");
+        crate::descriptor::forget(resource);
+        assert_eq!(mirror.reclaim_pool_views(1, None), 0, "the pool is still current");
+        assert_eq!(mirror.reclaim_pool_views(2, Some(&[])), 0, "the entry is outside this batch");
+        assert!(mirror.keeps(0));
+        assert_eq!(mirror.reclaim_pool_views(2, Some(&[entry])), 1);
+        assert!(!mirror.keeps(0));
+        assert_eq!(mirror.reclaim_pool_views(2, None), 0);
+    }
 
     /// Typed buffer views of integer formats are marked in the table of
     /// strides; float, normalized, raw and structured ones are not, and the
