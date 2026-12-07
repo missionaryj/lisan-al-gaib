@@ -57,8 +57,10 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
 /// A heap's size, and the largest buffer cut from one (larger ones are
-/// committed, as before).
-const HEAP: u64 = 128 << 20;
+/// committed, as before). 64 MiB: at 128 a drive on an RX 7700 XT left
+/// about 600 MB free in these heaps on the card, each heap kept for the
+/// long-lived pieces in it (ray tracing's structures, positions' pool).
+const HEAP: u64 = 64 << 20;
 const MOST: u64 = 32 << 20;
 /// What a buffer is placed on (`D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`).
 const STEP: u64 = 64 << 10;
@@ -184,7 +186,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     };
     let mut heap: Option<ID3D12Heap> = None;
     // SAFETY: plain creation.
-    let made = unsafe { device.CreateHeap(&desc, &mut heap) };
+    let made = { let _vt = crate::vramtrace::scope(crate::vramtrace::Site::Heap); unsafe { device.CreateHeap(&desc, &mut heap) } };
     let Some(heap) = made.ok().and(heap) else {
         let mut pools = pools();
         let pool = &mut pools[kind as usize];
@@ -196,6 +198,9 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     };
     crate::made::at("heap of placed buffers", HEAP);
     crate::hostmem::heap_of_pieces(kind.place(), HEAP);
+    if kind.place() == crate::hostmem::Place::Card {
+        crate::vramtrace::counted(HEAP);
+    }
     crate::host::name(&heap, || "a heap of placed buffers".into());
     let mut free = BTreeMap::new();
     if HEAP > len {

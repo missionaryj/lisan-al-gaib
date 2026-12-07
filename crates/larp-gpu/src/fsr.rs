@@ -275,7 +275,7 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
     memory("right before the FSR context is made");
     // SAFETY: the runtime's call with a chain of our descriptions, alive
     // for the call.
-    let result = unsafe { (api.create)(&mut context, &mut create.header, std::ptr::null()) };
+    let result = { let _vt = crate::vramtrace::scope(crate::vramtrace::Site::Ffx); unsafe { (api.create)(&mut context, &mut create.header, std::ptr::null()) } };
     memory("right after the FSR context is made");
     if result != ffx::OK || context.is_null() {
         return refused("the runtime refused it", result);

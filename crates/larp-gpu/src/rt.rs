@@ -587,10 +587,10 @@ fn buffer(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str) -> Option
     };
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: plain creation of a buffer.
-    let r = unsafe {
+    let r = { let _vt = crate::vramtrace::scope(crate::vramtrace::Site::Buffer); unsafe {
         host.device
             .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut made)
-    };
+    } };
     match r {
         Ok(()) => made.inspect(|b| {
             crate::hostmem::committed(crate::hostmem::Pool::RayTracing, &heap, b);

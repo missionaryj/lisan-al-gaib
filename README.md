@@ -39,6 +39,7 @@ render-resolution or upscaler change, and other crash fixes).
 | Shader pipeline compiling on every logical processor by default, at most one worker per 2 GB of RAM (`LARP_PRELOAD_THREADS`) | First compilation about 16 min instead of about 26 on the 7700X | Here |
 | `zen4` build profile and `tools/build-zen4.ps1`: fat LTO, one codegen unit, `target-cpu=znver4` | No measurable change in gameplay (37.1 → 37.5 fps, within run-to-run noise): the game is GPU-bound on this machine. For Ryzen 7000 and newer only (needs AVX-512); the plain release build runs everywhere | Here |
 | Render-target pool shared on 12 GB cards too (`LARP_ALIAS_SHARE`; upstream shares only under 10 GB); memory line and copy-back counts in release logs (`LARP_MEM_LINE`, `LARP_COPYBACK_STATS`) | 0.4 GB less on the card at the same frame rate (37.8 against 37.8 fps), under the layer's memory target in game, so it keeps mip textures instead of dropping them | Here |
+| Card memory: compute pipelines no earlier run dispatched released (`LARP_KEEP_COMPUTE`), occlusion query heaps shared between lists instead of kept by each, smaller texture heaps (16 MB, `LARP_TEX_BLOCK_MB`) and buffer heaps (64 MB); a video memory tracer (`LARP_VRAM_TRACE`) | In game 9.5–9.7 GB → 8.9–9.2 GB on the card at the same frame rate (35.4 against 35.7 fps): compute pipelines 471 → 255 MB, query heaps 171 → 1 MB, less free space held in heaps | Here |
 
 Planned, in rough order. Nothing below is done yet:
 

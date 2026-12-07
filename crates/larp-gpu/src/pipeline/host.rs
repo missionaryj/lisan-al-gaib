@@ -780,9 +780,9 @@ impl HostPipeline {
                 "compute",
                 // SAFETY: the description points at live data; the cached
                 // blob outlives the call.
-                |cached| unsafe {
+                |cached| { let _vt = crate::vramtrace::scope(crate::vramtrace::Site::ComputePipeline); unsafe {
                     host.device.CreateComputePipelineState(&*with_cached(&desc, cached, |d, c| d.CachedPSO = c))
-                },
+                } },
             );
             let pso = match made {
                 Ok(pso) => pso,
@@ -944,9 +944,9 @@ impl HostPipeline {
                 "graphics",
                 // SAFETY: the description points at live data; the cached
                 // blob outlives the call.
-                |cached| unsafe {
+                |cached| { let _vt = crate::vramtrace::scope(crate::vramtrace::Site::GraphicsPipeline); unsafe {
                     host.device.CreateGraphicsPipelineState(&*with_cached(desc, cached, |d, c| d.CachedPSO = c))
-                },
+                } },
             )
         };
         // Before the host compiles it: a crash in the driver's compiler
@@ -1082,7 +1082,7 @@ fn stream_pipeline<S>(
         kind,
         |cached| match cached {
             // SAFETY: the stream holds whole subobjects pointing at live data.
-            None => unsafe { device.CreatePipelineState(&desc) },
+            None => { let _vt = crate::vramtrace::scope(crate::vramtrace::Site::StreamPipeline); unsafe { device.CreatePipelineState(&desc) } },
             Some(_) => {
                 let mut with = Cached {
                     // SAFETY: subobjects of plain data and borrowed
@@ -1095,7 +1095,7 @@ fn stream_pipeline<S>(
                     pPipelineStateSubobjectStream: std::ptr::from_mut(&mut with).cast(),
                 };
                 // SAFETY: as above; the cached blob outlives the call.
-                unsafe { device.CreatePipelineState(&desc) }
+                { let _vt = crate::vramtrace::scope(crate::vramtrace::Site::StreamPipeline); unsafe { device.CreatePipelineState(&desc) } }
             }
         },
     )

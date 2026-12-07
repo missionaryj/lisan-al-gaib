@@ -1951,6 +1951,7 @@ fn create() -> windows::core::Result<Host> {
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
+        crate::vramtrace::set_adapter(adapter.as_ref());
         // AMD (VendorId 0x1002): the AMD-only translation workarounds (BVH builder
         // atomic UAV fences, `larp_shader::emit::bvh_fences_enabled`); NVIDIA unaffected.
         let ids = adapter.as_ref().and_then(|a| a.GetDesc1().ok()).map(|d| (d.VendorId, d.DeviceId));
@@ -7639,7 +7640,7 @@ impl Host {
         name(&differs, || "card compare results".into());
         let root = card_compare_root_signature(&self.device)?;
         // SAFETY: the blob's own bytes.
-        unsafe {
+        { let _vt = crate::vramtrace::scope(crate::vramtrace::Site::ComputePipeline); unsafe {
             let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
             let pso: ID3D12PipelineState = self.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 pRootSignature: std::mem::transmute_copy(&root),
@@ -7661,7 +7662,7 @@ impl Host {
                 out: 0,
                 inflight: if inflight_fetch() { self.make_card_inflight(RESULTS) } else { None },
             })
-        }
+        } }
     }
 
     /// [`CardInflight`] for `results` bytes of the compare's results; `None`
@@ -7702,7 +7703,7 @@ impl Host {
             unsafe { table_data.cast::<u32>().write_volatile(0) };
             let root = card_fetch_root_signature(&self.device)?;
             // SAFETY: the blob's own bytes.
-            unsafe {
+            { let _vt = crate::vramtrace::scope(crate::vramtrace::Site::ComputePipeline); unsafe {
                 let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
                 let pso: ID3D12PipelineState = self.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
                     pRootSignature: std::mem::transmute_copy(&root),
@@ -7720,7 +7721,7 @@ impl Host {
                     landed: 0,
                     brought: Vec::new(),
                 })
-            }
+            } }
         })();
         match made {
             Ok(inflight) => {
@@ -12658,7 +12659,7 @@ impl Host {
         };
         let mut buffer: Option<ID3D12Resource> = None;
         // SAFETY: plain creation of a read-back buffer.
-        let made = unsafe {
+        let made = { let _vt = crate::vramtrace::scope(crate::vramtrace::Site::Buffer); unsafe {
             self.device.CreateCommittedResource(
                 &heap,
                 D3D12_HEAP_FLAG_NONE,
@@ -12667,7 +12668,7 @@ impl Host {
                 None,
                 &mut buffer,
             )
-        };
+        } };
         match made {
             Ok(()) => buffer.inspect(|b| {
                 crate::hostmem::committed(pool, &heap, b);
@@ -12724,7 +12725,7 @@ impl Host {
         let mut buffer: Option<ID3D12Resource> = None;
         let mut data = std::ptr::null_mut();
         // SAFETY: plain creation and mapping of an upload buffer.
-        let made = unsafe {
+        let made = { let _vt = crate::vramtrace::scope(crate::vramtrace::Site::Buffer); unsafe {
             self.device
                 .CreateCommittedResource(
                     &heap,
@@ -12738,7 +12739,7 @@ impl Host {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
                     b.Map(0, None, Some(&mut data))
                 })
-        };
+        } };
         match made {
             Ok(()) => Some((
                 buffer.inspect(|b| {
@@ -13111,6 +13112,7 @@ impl Meter {
         crate::nullviews::line(frames);
         crate::overlay::perf::second(card_clock_line(frames, ms), copy_mb);
         crate::hostmem::second();
+        crate::vramtrace::second();
         crate::heapfeed::line(frames);
         copy_line(frames);
         presents_ahead_line();
@@ -13413,10 +13415,10 @@ impl Host {
             settle_now(WHY_SYNC);
             crate::dlssfg::before_resize();
             // SAFETY: no back buffer is held; every submission was waited for.
-            let resized = unsafe {
+            let resized = { let _vt = crate::vramtrace::scope(crate::vramtrace::Site::SwapChain); unsafe {
                 p.swap_chain
                     .ResizeBuffers(buffers(), width, height, format, swap_chain_flags())
-            };
+            } };
             match resized {
                 Ok(()) => {
                     (p.width, p.height, p.format) = (width, height, format);
@@ -14032,7 +14034,7 @@ impl Host {
         let mut buffer: Option<ID3D12Resource> = None;
         let mut data = std::ptr::null_mut();
         // SAFETY: plain creation and mapping of a CPU-visible buffer.
-        let made = unsafe {
+        let made = { let _vt = crate::vramtrace::scope(crate::vramtrace::Site::Buffer); unsafe {
             self.device
                 .CreateCommittedResource(
                     &heap,
@@ -14046,7 +14048,7 @@ impl Host {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
                     b.Map(0, None, Some(&mut data))
                 })
-        };
+        } };
         match made {
             Ok(()) => Some((
                 buffer.inspect(|b| {
@@ -14109,14 +14111,14 @@ impl Host {
         let mut buffer: Option<ID3D12Resource> = None;
         let mut data = std::ptr::null_mut();
         // SAFETY: plain creation and mapping of a CPU-visible buffer.
-        let made = unsafe {
+        let made = { let _vt = crate::vramtrace::scope(crate::vramtrace::Site::Buffer); unsafe {
             self.device
                 .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buffer)
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
                     b.Map(0, None, Some(&mut data))
                 })
-        };
+        } };
         match made {
             Ok(()) => Some((
                 buffer.inspect(|b| {
@@ -14160,7 +14162,7 @@ impl Host {
         };
         let mut buffer: Option<ID3D12Resource> = None;
         // SAFETY: plain creation of a device-local buffer.
-        let made = unsafe {
+        let made = { let _vt = crate::vramtrace::scope(crate::vramtrace::Site::Buffer); unsafe {
             self.device.CreateCommittedResource(
                 &heap,
                 D3D12_HEAP_FLAG_NONE,
@@ -14169,7 +14171,7 @@ impl Host {
                 None,
                 &mut buffer,
             )
-        };
+        } };
         match made {
             Ok(()) => buffer.inspect(|b| {
                 crate::hostmem::committed(pool, &heap, b);
@@ -14206,7 +14208,7 @@ impl Host {
         };
         let mut heap: Option<ID3D12Heap> = None;
         // SAFETY: plain creation.
-        let made = unsafe { self.device.CreateHeap(&desc, &mut heap) };
+        let made = { let _vt = crate::vramtrace::scope(crate::vramtrace::Site::Heap); unsafe { self.device.CreateHeap(&desc, &mut heap) } };
         let heap = match made.ok().and(heap) {
             Some(heap) => heap,
             None => {
