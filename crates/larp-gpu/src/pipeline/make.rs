@@ -393,7 +393,7 @@ fn dispatched_list() -> &'static HashSet<String> {
     DISPATCHED.get_or_init(|| if keep_drawn() { super::created::dispatched() } else { HashSet::new() })
 }
 
-/// `LARP_PIPELINE_HOLD` (`all`, the default, or `drawn`): what the title is
+/// `LARP_PIPELINE_HOLD` (`drawn`, the default here, or `all`): what the title is
 /// held at its menu for ([`holding_input`]) and its render phases wait for
 /// ([`wait_until_all_made`]).
 ///
@@ -453,11 +453,15 @@ fn hold_drawn() -> bool {
 /// Entries the drawn list needs for a `drawn` hold ([`hold_drawn`]).
 const DRAWN_HOLD_MIN: usize = 200;
 
+/// `drawn` unless the value is `all` (lisan al gaib: `drawn` is the
+/// default, as a first compilation after a change to the translation
+/// held the title 558 s on a Ryzen 7 7700X for 102,777 pipelines, of
+/// which the drawn and dispatched lists name about 6,900).
 fn parse_hold_drawn(value: Option<&str>) -> bool {
-    value.is_some_and(|v| v.trim().eq_ignore_ascii_case("drawn"))
+    !value.is_some_and(|v| v.trim().eq_ignore_ascii_case("all"))
 }
 
-/// `LARP_PIPELINE_BACKGROUND_THREADS` (1 to 32, default 2): the workers
+/// `LARP_PIPELINE_BACKGROUND_THREADS` (1 to 32, default 4): the workers
 /// that make the rest after a `drawn` hold ([`role`]). Beside them one
 /// worker makes only what the title waits for.
 fn background_workers() -> usize {
@@ -469,7 +473,11 @@ fn parse_background_workers(value: Option<&str>) -> usize {
     value.and_then(|v| v.trim().parse::<usize>().ok()).map_or(BACKGROUND_WORKERS, |n| n.clamp(1, 32))
 }
 
-const BACKGROUND_WORKERS: usize = 2;
+/// Four at the lowest priority: the title is bound by the card, not the
+/// processor, on the reference machine (16 logical processors), and the
+/// rest after a `drawn` hold (about 96,000 pipelines) takes about half as
+/// long as with two.
+const BACKGROUND_WORKERS: usize = 4;
 
 /// Each worker's own thread handle (`OpenThread`, as a number; 0: none),
 /// by its index, never closed: a handle closed and its number taken again
@@ -2030,10 +2038,11 @@ mod tests {
 
     #[test]
     fn hold_switch_parses() {
-        assert!(!parse_hold_drawn(None));
+        assert!(parse_hold_drawn(None));
         assert!(!parse_hold_drawn(Some("all")));
-        assert!(!parse_hold_drawn(Some("")));
-        assert!(!parse_hold_drawn(Some("1")));
+        assert!(!parse_hold_drawn(Some(" ALL ")));
+        assert!(parse_hold_drawn(Some("")));
+        assert!(parse_hold_drawn(Some("1")));
         assert!(parse_hold_drawn(Some("drawn")));
         assert!(parse_hold_drawn(Some(" Drawn ")));
     }
