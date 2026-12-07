@@ -493,6 +493,11 @@ pub(super) fn record(list: &ID3D12GraphicsCommandList, work: &[(Arc<Kept>, Arc<H
     }
 }
 
+/// The bytes the copies of `work` copy (`LARP_COPYBACK_STATS`).
+pub(super) fn bytes_of(work: &[(Arc<Kept>, Arc<HostTexture>)]) -> u64 {
+    work.iter().map(|(k, _)| k.size).sum()
+}
+
 /// The copies of `work` were recorded behind a submission sent in `frame`.
 pub(super) fn sent(work: &[(Arc<Kept>, Arc<HostTexture>)], frame: u64) {
     for (k, _) in work {

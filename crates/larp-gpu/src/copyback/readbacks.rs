@@ -347,6 +347,11 @@ impl Copy {
     }
 }
 
+/// The bytes `copies` copy (`LARP_COPYBACK_STATS`).
+pub(super) fn bytes_of(copies: &[Copy]) -> u64 {
+    copies.iter().map(Copy::bytes).sum()
+}
+
 /// A copy recorded behind a submission, landed once it has run.
 pub(crate) struct Back {
     copy: Copy,

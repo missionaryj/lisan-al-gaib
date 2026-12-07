@@ -24,6 +24,11 @@ targets the reference machine:
 
 ## What's different from larp-amd
 
+Based on larp-amd 4.5.1 with its 4.5.2 hotfix merged ahead of release
+([larp-amd#448](https://github.com/iceboerg00/larp-amd/pull/448): the RX 9000
+pipeline-build crash, the explosion GPU hang, video memory left behind after a
+render-resolution or upscaler change, and other crash fixes).
+
 | Change | Effect on the reference machine | Status |
 |---|---|---|
 | Recording threads and the layer's frame threads raised to the title's task-worker priority | Gameplay average 34.2 → 37.8 fps, median frame 28.3 → 24.9 ms, frames over 33 ms 21% → 14% | Here; also sent upstream as [larp-amd#248](https://github.com/iceboerg00/larp-amd/pull/248) |
@@ -33,6 +38,7 @@ targets the reference machine:
 | Crash-safe pixel shaders (no "live quads") for every affected shader by default on AMD (`LARP_NO_LIVE_QUADS`; `list` gives upstream's three-shader default) | Against the RDNA GPU page-fault device removals (`0x887A0006`, larp-amd issue 253); compiles no slower on an RX 7700 XT | Here |
 | Shader pipeline compiling on every logical processor by default, at most one worker per 2 GB of RAM (`LARP_PRELOAD_THREADS`) | First compilation about 16 min instead of about 26 on the 7700X | Here |
 | `zen4` build profile and `tools/build-zen4.ps1`: fat LTO, one codegen unit, `target-cpu=znver4` | No measurable change in gameplay (37.1 → 37.5 fps, within run-to-run noise): the game is GPU-bound on this machine. For Ryzen 7000 and newer only (needs AVX-512); the plain release build runs everywhere | Here |
+| Render-target pool shared on 12 GB cards too (`LARP_ALIAS_SHARE`; upstream shares only under 10 GB); memory line and copy-back counts in release logs (`LARP_MEM_LINE`, `LARP_COPYBACK_STATS`) | 0.4 GB less on the card at the same frame rate (37.8 against 37.8 fps), under the layer's memory target in game, so it keeps mip textures instead of dropping them | Here |
 
 Planned, in rough order. Nothing below is done yet:
 

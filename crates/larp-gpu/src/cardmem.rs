@@ -272,8 +272,16 @@ pub(crate) fn share_pool() -> bool {
 /// The budget under which the alias pool's host copies share memory
 /// ([`share_pool`]): as a Series S, with a host copy each, the layer held
 /// 9.4 to 9.7 GB on the card. (The system's budget is under the card's
-/// size: a card of 10 GB has about 9.)
-const SHARE_UNDER: u64 = 10 << 30;
+/// size: a card of 10 GB has about 9.) The first figures come at the menu,
+/// before the world is on the card, and the budget falls once it is: on a
+/// 12 GB card (RX 7700 XT, Series X, full texture detail) from 11.3 GB at
+/// the menu to 10.0 GB in the world, where a host copy each held 1.98 GB of
+/// texture objects and kept the use over the target the whole drive, every
+/// kept mip texture dropped as it was kept. Shared, the layer held 0.4 GB
+/// less on the card, stayed under the target and kept 0.2 to 0.4 GB of mip
+/// textures, at the same frame rate (37.8 fps against 37.8, two benches each
+/// at one spot). So a 12 GB card shares too; a 16 GB card (about 15) does not.
+const SHARE_UNDER: u64 = 13 << 30;
 
 /// The bytes [`may_place`] allowed since the last look at the system.
 static PLACED_SINCE: AtomicU64 = AtomicU64::new(0);

@@ -233,6 +233,7 @@ pub(crate) fn behind(
     if kept.is_empty() && buffer_copies.is_empty() {
         return None;
     }
+    stats(&kept, &buffer_copies);
     let frame = crate::frame::current();
     // Every host texture copied, once.
     let mut sources: Vec<&Arc<HostTexture>> = Vec::new();
@@ -272,6 +273,33 @@ pub(crate) fn behind(
         last.defer_texture_backs(kept.into_iter().map(|(k, _)| Back(k, frame)).collect());
     }
     Some(list)
+}
+
+/// With `LARP_COPYBACK_STATS`: every 600 lists of copies back, how many
+/// copies and bytes they held, by kind.
+fn stats(kept: &[(Arc<buffers::Kept>, Arc<HostTexture>)], copies: &[readbacks::Copy]) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("LARP_COPYBACK_STATS").is_some()) {
+        return;
+    }
+    static S: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+    let (tb, rb) = (buffers::bytes_of(kept), readbacks::bytes_of(copies));
+    S[1].fetch_add(kept.len() as u64, Relaxed);
+    S[2].fetch_add(tb, Relaxed);
+    S[3].fetch_add(copies.len() as u64, Relaxed);
+    S[4].fetch_add(rb, Relaxed);
+    S[5].fetch_max(tb + rb, Relaxed);
+    if S[0].fetch_add(1, Relaxed) % 600 == 599 {
+        let v: [u64; 6] = std::array::from_fn(|i| S[i].swap(0, Relaxed));
+        tracing::info!(
+            "copies back (LARP_COPYBACK_STATS) over 600 lists: texture copies {:.2} a list, {:.1} KiB a list; readback object copies {:.2} a list, {:.1} KiB a list; most bytes in one list {:.1} KiB",
+            v[1] as f64 / 600.0,
+            v[2] as f64 / 600.0 / 1024.0,
+            v[3] as f64 / 600.0,
+            v[4] as f64 / 600.0 / 1024.0,
+            v[5] as f64 / 1024.0
+        );
+    }
 }
 
 /// The copies into textures' readback buffers of a submission that has
