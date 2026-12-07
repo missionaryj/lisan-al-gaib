@@ -743,6 +743,137 @@ mod gpu {
         }
     }
 
+    /// The f16 the console's `v_cvt_f16_f32` gives for f32 bits `x` with
+    /// MODE's default rounding, worked out apart from the translation:
+    /// nearest, ties to even, by exact integer arithmetic on the units of
+    /// the half's spacing; f32 denormals read as zero; 65520 and above
+    /// infinity; a NaN's payload top, quieted.
+    fn half_nearest(x: u32) -> u32 {
+        let sign = x >> 16 & 0x8000;
+        let a = x & 0x7FFF_FFFF;
+        if a > 0x7F80_0000 {
+            return sign | 0x7E00 | (a >> 13 & 0x3FF);
+        }
+        let exp = (a >> 23) as i32;
+        if exp == 0 {
+            return sign;
+        }
+        if exp == 0xFF {
+            return sign | 0x7C00;
+        }
+        // |x| = mant * 2^(exp - 150); a half's unit is 2^max(e - 10, -24).
+        let mant = u64::from(a & 0x7F_FFFF | 0x80_0000);
+        let e = exp - 127;
+        let unit = (e - 10).max(-24);
+        let drop = unit - (exp - 150);
+        let q = if drop <= 0 {
+            mant << -drop
+        } else if drop >= 64 {
+            0
+        } else {
+            let (q, rest, half) = (mant >> drop, mant & ((1 << drop) - 1), 1u64 << (drop - 1));
+            q + u64::from(rest > half || (rest == half && q & 1 == 1))
+        };
+        // Units of 2^-24 below 2^-14 are the denormal's bits; above, the
+        // exponent's base (a count of 2048 is the next exponent's first).
+        let h = if unit == -24 { q } else { ((e + 14) as u64) * 1024 + q };
+        sign | h.min(0x7C00) as u32
+    }
+
+    /// The f32 an f16's bits stand for.
+    fn half_value(h: u32) -> f32 {
+        let (sign, exp, frac) = (h >> 15 & 1, h >> 10 & 0x1F, h & 0x3FF);
+        let v = match exp {
+            0 => frac as f32 * (-24f32).exp2(),
+            0x1F if frac == 0 => f32::INFINITY,
+            0x1F => f32::NAN,
+            _ => (1.0 + frac as f32 / 1024.0) * (exp as f32 - 15.0).exp2(),
+        };
+        if sign == 1 { -v } else { v }
+    }
+
+    /// f32 bits around every rounding case of f32 to f16: each half of a
+    /// stride (every one below 2^-13, the denormals and the first normals,
+    /// and at the top), the midpoints to the next half and one f32 ulp
+    /// either side of them, both signs; zeros, f32 denormals, infinities,
+    /// NaNs, the overflow edge, and a spread of other bit patterns.
+    fn half_rounding_cases() -> Vec<u32> {
+        let mut xs = vec![
+            0, 1, 0x7F_FFFF, 0x7F80_0000, 0x7FC0_0000, 0x7F80_0001, 0x7FFF_FFFF, 0x7FC1_2345, 0x7F7F_FFFF,
+            65504f32.to_bits(), 65519f32.to_bits(), 65519.996f32.to_bits(), 65520f32.to_bits(), 65536f32.to_bits(),
+            1e10f32.to_bits(), (-24f32).exp2().to_bits(), (-25f32).exp2().to_bits(), (-26f32).exp2().to_bits(),
+            (3.0 * (-25f32).exp2()).to_bits(), (-14f32).exp2().to_bits(), ((-14f32).exp2() - (-25f32).exp2()).to_bits(),
+        ];
+        for h in (0..0x7C00u32).filter(|&h| h < 0x0800 || h > 0x7B00 || h % 7 == 0) {
+            let (lo, hi) = (half_value(h), half_value(h + 1));
+            let mid = ((f64::from(lo) + f64::from(hi)) / 2.0) as f32;
+            xs.extend([lo.to_bits(), mid.to_bits(), mid.to_bits() + 1, mid.to_bits().saturating_sub(1)]);
+        }
+        let mut seed = 0x2545_F491u32;
+        for _ in 0..4096 {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            xs.push(seed);
+        }
+        let negative: Vec<u32> = xs.iter().map(|x| x ^ 0x8000_0000).collect();
+        xs.extend(negative);
+        xs
+    }
+
+    /// `v_cvt_f16_f32` rounds to nearest, ties to even, as the console does
+    /// by default (`Lower::f16_bits_nearest`), for every rounding case.
+    #[test]
+    fn f32_to_f16_rounds_to_nearest_even_on_the_host() {
+        // v_cvt_f16_f32 v0, v1.
+        let shader = build_valu_cs(&[vop1(0x00A, 0, vgpr(1))]);
+        let cases: Vec<[u32; 4]> = half_rounding_cases().into_iter().map(|x| [x, 0, 0, 0]).collect();
+        let (mut wrong, mut checked) = (Vec::new(), 0);
+        run_cases(&shader, &cases, |backend, [x, ..], got| {
+            checked += 1;
+            let want = half_nearest(x);
+            if got & 0xFFFF != want && wrong.len() < 20 {
+                wrong.push(format!("{backend}: {x:#010x} ({}) -> {:#06x}, want {want:#06x}", f32::from_bits(x), got & 0xFFFF));
+            }
+        });
+        assert!(wrong.is_empty(), "f32 to f16:\n{}", wrong.join("\n"));
+        assert!(checked >= cases.len(), "{checked} of {} cases checked", cases.len());
+        eprintln!("f32 to f16: {checked} results checked ({} cases)", cases.len());
+    }
+
+    /// `v_add_f16` of two halves gives the sum rounded to a half, nearest
+    /// even (the f32 sum of two halves is exact, so rounding it once is the
+    /// console's rounding of the exact sum). Normal and zero halves, as a
+    /// host may flush denormal inputs.
+    #[test]
+    fn f16_addition_rounds_its_sum_to_nearest_even_on_the_host() {
+        // v_add_f16 v0, v1, v2.
+        let shader = build_valu_cs(&[0x032 << 25 | 2 << 9 | u32::from(vgpr(1))]);
+        let normal = |h: u32| h & 0x7C00 != 0 && h & 0x7C00 != 0x7C00;
+        let mut seed = 0x9E37_79B9u32;
+        let mut cases = Vec::new();
+        while cases.len() < 6000 {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            let (a, b) = (seed & 0xFFFF, seed >> 16);
+            if normal(a) && normal(b) {
+                cases.push([a, b, 0, 0]);
+            }
+        }
+        // Ties: 1 + 2^-11 (between 1 and its next half), the largest half
+        // plus half its spacing (to infinity), and an exact cancellation.
+        cases.extend([[0x3C00, 0x1000, 0, 0], [0x3C01, 0x1000, 0, 0], [0x7BFF, 0x5000, 0, 0], [0x3C00, 0xBC00, 0, 0]]);
+        let mut wrong = Vec::new();
+        run_cases(&shader, &cases, |backend, [a, b, ..], got| {
+            let want = half_nearest((half_value(a) + half_value(b)).to_bits());
+            if got & 0xFFFF != want && wrong.len() < 20 {
+                wrong.push(format!("{backend}: {a:#06x} + {b:#06x} -> {:#06x}, want {want:#06x}", got & 0xFFFF));
+            }
+        });
+        assert!(wrong.is_empty(), "f16 addition:\n{}", wrong.join("\n"));
+    }
+
     /// d16 data through a typed view the program picks from the view heap,
     /// as the face network keeps its tensors (`R16G16B16A16_UINT`): stored
     /// (`buffer_store_format_d16_xyzw` at element 0 of the unordered view at

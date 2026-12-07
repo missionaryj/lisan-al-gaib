@@ -5098,12 +5098,70 @@ impl<'a> Lower<'a> {
         self.f16_bits(f, rtz)
     }
 
+    /// [`Self::f16_bits`] to nearest even, by one f32 addition, which the host rounds to
+    /// nearest even (D3D's rule for f32 arithmetic; the emitted operations carry no
+    /// fast-math flags, so a driver keeps it as it stands): `|f|` plus `M = 2^(E + 13)`,
+    /// with `E` the exponent of `|f|` held within the halves' -14 to 15, is a float whose
+    /// unit in the last place is 2^(E - 10), the halves' spacing at `E` (below 2^-14 the
+    /// denormals' 2^-24): the sum is `|f|` rounded to a half, ties to even, and its bits
+    /// above `M`'s count that half's units, so the half is `(E + 14) * 1024` plus them (a
+    /// denormal's count alone at `E = -14`; a sum carried to 2^(E + 1) counts the next
+    /// exponent's first half). An f32 denormal sums to `M` itself, a zero, as it reads
+    /// whether or not the host flushes it. From 2^16 up, and infinity, the count passes
+    /// 0x7C00 and is held there (infinity, where 65520 and above round to). A NaN takes
+    /// its payload's top, quieted, as below. About 19 operations, against some 40 for the
+    /// same rounding done on the bits alone.
+    fn f16_bits_nearest(&mut self, f: V) -> V {
+        let c = self.cur;
+        let x = self.as_int(f);
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+        let i32t = self.s.t.i32;
+        let magnitude = k(self, 0x7FFF_FFFF);
+        let a = self.s.m.bin(c, Bin::And, x, magnitude);
+        let exponent = k(self, 0x7F80_0000);
+        let e = self.s.m.bin(c, Bin::And, a, exponent);
+        // 2^-14 and 2^15: the halves' lowest and highest exponents (UMax 39, UMin 40).
+        let lowest = k(self, 0x3880_0000);
+        let e = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 39, &[e, lowest]);
+        let highest = k(self, 0x4700_0000);
+        let e = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[e, highest]);
+        let k13 = k(self, 13 << 23);
+        let m = self.s.m.bin(c, Bin::Add, e, k13);
+        let (fa, fm) = (self.as_float(a), self.as_float(m));
+        let sum = self.s.m.bin(c, Bin::Add, fa, fm);
+        let sum = self.as_int(sum);
+        let units = self.s.m.bin(c, Bin::Sub, sum, m);
+        // (E + 14) * 1024 = (m >> 13) - 126 * 1024, `m`'s low 23 bits being zero.
+        let k13 = k(self, 13);
+        let base = self.s.m.bin(c, Bin::LShr, m, k13);
+        let r = self.s.m.bin(c, Bin::Add, base, units);
+        let rebase = k(self, (126u32 * 1024).wrapping_neg());
+        let r = self.s.m.bin(c, Bin::Add, r, rebase);
+        let inf = k(self, 0x7C00);
+        let r = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[r, inf]);
+        let infinity = k(self, 0x7F80_0000);
+        let is_nan = self.s.m.cmp(c, pred::IUGT, a, infinity);
+        let payload = self.s.m.bin(c, Bin::LShr, a, k13);
+        let (low10, quiet) = (k(self, 0x3FF), k(self, 0x7E00));
+        let payload = self.s.m.bin(c, Bin::And, payload, low10);
+        let nan = self.s.m.bin(c, Bin::Or, payload, quiet);
+        let r = self.s.m.select(c, is_nan, nan, r);
+        let k16 = k(self, 16);
+        let sign = self.s.m.bin(c, Bin::LShr, x, k16);
+        let top = k(self, 0x8000);
+        let sign = self.s.m.bin(c, Bin::And, sign, top);
+        self.s.m.bin(c, Bin::Or, r, sign)
+    }
+
     /// `f` as an f16 in the low bits, rounded toward zero (`rtz`) or to nearest even, on
     /// the bits: the host's own conversion rounds as it likes (D3D lets `f32tof16` round
     /// toward zero; NVIDIA's, AMD's and WARP's do). f32 denormals read as zero (they round
     /// to a zero either way); an overflow is infinity to nearest, the largest half toward
     /// zero; a NaN keeps the top of its payload, quieted (as RDNA2 converts).
     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
+        if !rtz {
+            return self.f16_bits_nearest(f);
+        }
         let c = self.cur;
         let x = self.as_int(f);
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
