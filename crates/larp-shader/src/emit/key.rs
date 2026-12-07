@@ -46,6 +46,8 @@ pub const REVISIONS: &[(&str, u32)] = &[
     ("mesh_counts_exact", 1),
     // `LARP_MESH_EDGE_FLAGS=1`.
     ("mesh_edge_flags", 1),
+    // f32 results narrowed to f16 by the host's `fptrunc` (`native_f16`).
+    ("native_f16", 1),
 ];
 
 /// Whether this host takes the path of the revision named `name`; one not
@@ -60,6 +62,7 @@ fn takes(name: &str) -> bool {
         "bvh_fences" => lower::bvh_fences_enabled(),
         "mesh_counts_exact" => lower::mesh_counts_exact(),
         "mesh_edge_flags" => super::mesh_edge_flags(),
+        "native_f16" => lower::native_f16(),
         _ => true,
     }
 }

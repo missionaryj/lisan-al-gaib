@@ -2109,6 +2109,28 @@ pub fn bvh_fences_enabled() -> bool {
     }
 }
 
+static HOST_NATIVE16: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tells the translator whether the host runs native 16-bit shader operations
+/// (`D3D12_OPTIONS4::Native16BitShaderOpsSupported`): see [`native_f16`].
+pub fn set_host_native16(on: bool) {
+    HOST_NATIVE16.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether f32 results narrowed to f16 to nearest even are converted by the host's own
+/// `fptrunc` to `half` ([`Lower::f16_bits_native`], one instruction) in place of the
+/// rounding done in f32 and i32 operations ([`Lower::f16_bits_nearest`], about 19): opt-in,
+/// on only with `LARP_NATIVE_F16=1` and where [`set_host_native16`] said the host runs native
+/// 16-bit operations. Off by default: on an RX 7700 XT it benched within run-to-run noise.
+pub fn native_f16() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_NATIVE_F16.get() {
+        return on;
+    }
+    std::env::var("LARP_NATIVE_F16").ok().as_deref().map(str::trim) == Some("1")
+        && HOST_NATIVE16.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 static HOST_RDNA2: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Tells the translator whether the host GPU is AMD RDNA 2 under Windows: an RX 6000 card by its
@@ -2267,6 +2289,9 @@ thread_local! {
     /// For tests on this thread: [`host_uses_wave32`] as if the host's widest wave were 32
     /// lanes (`Some(true)`) or 64 (`Some(false)`), whatever [`set_host_max_wave`] said.
     pub(super) static TEST_HOST_WAVE32: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// For tests on this thread: [`native_f16`] on or off, whatever the host and
+    /// `LARP_NATIVE_F16` say.
+    pub(super) static TEST_NATIVE_F16: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// The host GPU's `WaveLaneCountMax`: 32 lets console wave64 compute programs whose cross-lane
@@ -5096,6 +5121,33 @@ impl<'a> Lower<'a> {
     fn f16_narrow(&mut self, f: V) -> V {
         let rtz = self.mode16 == Some(3);
         self.f16_bits(f, rtz)
+    }
+
+    /// `f`, an f32 that is exactly a half, as that half's bits in the low 16: by the
+    /// host's `fptrunc` to `half` where it runs native 16-bit operations ([`native_f16`];
+    /// one instruction, its rounding never comes into it: AMD's rounds toward zero), else
+    /// as [`Self::f16_bits_nearest`] makes them.
+    fn f16_bits_exact(&mut self, f: V) -> V {
+        if !native_f16() {
+            return self.f16_bits_nearest(f);
+        }
+        let h = self.to_half(f);
+        self.half_bits(h)
+    }
+
+    /// `f` (an f32 that is exactly a half) as a `half` value, by `fptrunc`.
+    fn to_half(&mut self, f: V) -> V {
+        let half = self.s.m.half();
+        self.s.flags |= flags::NATIVE_16BIT;
+        self.s.m.cast(self.cur, Cast::FpTrunc, f, half)
+    }
+
+    /// A `half` value's bits in the low 16 of an i32.
+    fn half_bits(&mut self, h: V) -> V {
+        let c = self.cur;
+        let i16t = self.s.m.int(16);
+        let bits = self.s.m.cast(c, Cast::Bitcast, h, i16t);
+        self.s.m.cast(c, Cast::ZExt, bits, self.s.t.i32)
     }
 
     /// [`Self::f16_bits`] to nearest even, by one f32 addition, which the host rounds to
@@ -11647,6 +11699,48 @@ impl<'a> Lower<'a> {
         Ok(f)
     }
 
+    /// An f16 source as a native `half` ([`native_f16`]), with its abs/neg modifiers
+    /// applied to the sign bit, as the console applies them.
+    fn half_hsrc(&mut self, inst: &Inst, k: usize) -> Result<V, Why> {
+        let Fields::Valu(v) = &inst.fields else {
+            unreachable!()
+        };
+        let mut h = self.half_src(inst, k)?;
+        let c = self.cur;
+        if v.abs >> k & 1 != 0 {
+            let m = self.s.m.i32(0x7FFF);
+            h = self.s.m.bin(c, Bin::And, h, m);
+        }
+        if v.neg >> k & 1 != 0 {
+            let m = self.s.m.i32(0x8000);
+            h = self.s.m.bin(c, Bin::Xor, h, m);
+        }
+        Ok(self.bits_half(h))
+    }
+
+    /// The f16 in the low 16 bits of `x` (the rest 0) as a native `half`.
+    fn bits_half(&mut self, x: V) -> V {
+        let c = self.cur;
+        let i16t = self.s.m.int(16);
+        let half = self.s.m.half();
+        self.s.flags |= flags::NATIVE_16BIT;
+        let t = self.s.m.cast(c, Cast::Trunc, x, i16t);
+        self.s.m.cast(c, Cast::Bitcast, t, half)
+    }
+
+    /// A native `half` clamped to [0, 1] (DXIL Saturate on halves): clamping the
+    /// rounded value is rounding the clamped one, 0 and 1 being halves.
+    fn half_saturate(&mut self, h: V) -> V {
+        let half = self.s.m.half();
+        self.s.op(self.cur, "unary.f16", Attr::ReadNone, half, 7, &[h])
+    }
+
+    /// A native fused multiply-add of three `half`s (DXIL FMad on halves).
+    fn half_fma(&mut self, a: V, b: V, acc: V) -> V {
+        let half = self.s.m.half();
+        self.s.op(self.cur, "tertiary.f16", Attr::ReadNone, half, 46, &[a, b, acc])
+    }
+
     /// Writes a 16-bit result (low bits of `x`) into the destination's low
     /// half, or its high half with op_sel bit 3 (or an SDWA WORD_1 select);
     /// the other half is kept (GFX10).
@@ -11795,6 +11889,32 @@ impl<'a> Lower<'a> {
         }
         if float2.contains(&name) {
             let (a, b) = (self.half_fsrc(inst, 0)?, self.half_fsrc(inst, 1)?);
+            // Sums, differences and products in the host's own 16-bit arithmetic (the
+            // halves taken from their exact f32s), rounded to nearest even as the console's.
+            if native_f16() && v.omod == 0 && self.mode16 != Some(3)
+                && matches!(name, "v_add_f16" | "v_sub_f16" | "v_subrev_f16" | "v_mul_f16")
+            {
+                let (ha, hb) = (self.half_hsrc(inst, 0)?, self.half_hsrc(inst, 1)?);
+                let mut r = match name {
+                    "v_add_f16" => self.s.m.bin(c, Bin::Add, ha, hb),
+                    "v_sub_f16" => self.s.m.bin(c, Bin::Sub, ha, hb),
+                    "v_subrev_f16" => self.s.m.bin(c, Bin::Sub, hb, ha),
+                    _ => self.s.m.bin(c, Bin::Mul, ha, hb),
+                };
+                if v.clamp {
+                    r = self.half_saturate(r);
+                }
+                let h = self.half_bits(r);
+                return self.write_half(inst, h, guard);
+            }
+            if matches!(name, "v_max_f16" | "v_min_f16") && v.omod == 0 {
+                let mut r = self.max_min(name == "v_max_f16", a, b);
+                if v.clamp {
+                    r = self.unary(7, r);
+                }
+                let h = self.f16_bits_exact(r);
+                return self.write_half(inst, h, guard);
+            }
             let r = match name {
                 "v_add_f16" => self.s.m.bin(c, Bin::Add, a, b),
                 "v_sub_f16" => self.s.m.bin(c, Bin::Sub, a, b),
@@ -11804,6 +11924,38 @@ impl<'a> Lower<'a> {
                 _ => self.max_min(false, a, b),
             };
             return float_result(self, r);
+        }
+        if float3.contains(&name)
+            && native_f16()
+            && v.omod == 0
+            && self.mode16 != Some(3)
+            && matches!(name, "v_fma_f16" | "v_fmac_f16")
+        {
+            // Fused, as the console's: the host's FMad on halves (AMD's v_fma_f16).
+            let (a, b) = (self.half_hsrc(inst, 0)?, self.half_hsrc(inst, 1)?);
+            let acc = if name == "v_fmac_f16" {
+                let Some(Operand::Vector { reg, .. }) = v.dst else {
+                    return Err("an accumulator");
+                };
+                let x = self.i32_of(inst.read(Reg::V(reg)).ok_or("an accumulator")?)?;
+                let x = if v.opsel >> 3 & 1 != 0 {
+                    let k16 = self.s.m.i32(16);
+                    self.s.m.bin(c, Bin::LShr, x, k16)
+                } else {
+                    x
+                };
+                let m = self.s.m.i32(0xFFFF);
+                let x = self.s.m.bin(c, Bin::And, x, m);
+                self.bits_half(x)
+            } else {
+                self.half_hsrc(inst, 2)?
+            };
+            let mut r = self.half_fma(a, b, acc);
+            if v.clamp {
+                r = self.half_saturate(r);
+            }
+            let h = self.half_bits(r);
+            return self.write_half(inst, h, guard);
         }
         if float3.contains(&name) {
             let (a, b) = (self.half_fsrc(inst, 0)?, self.half_fsrc(inst, 1)?);
@@ -11840,6 +11992,12 @@ impl<'a> Lower<'a> {
                 }
                 _ => self.med3(a, b, acc),
             };
+            if !matches!(name, "v_fma_f16" | "v_fmac_f16" | "v_mad_f16" | "v_mac_f16") && v.omod == 0 {
+                // One of the halves (or a clamp's 0 or 1): exactly a half.
+                let r = if v.clamp { self.unary(7, r) } else { r };
+                let h = self.f16_bits_exact(r);
+                return self.write_half(inst, h, guard);
+            }
             return float_result(self, r);
         }
         if float1.contains(&name) {
@@ -12086,7 +12244,32 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let f32t = self.s.t.f32;
         let mut halves = Vec::new();
+        // Sums, products and fused multiply-adds in the host's own 16-bit arithmetic
+        // ([`native_f16`]), rounded to nearest even as the console's.
+        let native = float && native_f16() && self.mode16 != Some(3) && matches!(op, "add_f16" | "mul_f16" | "fma_f16");
         for high in [false, true] {
+            if native {
+                let mut xs = Vec::new();
+                for k in 0..n {
+                    let mut h = self.packed_src(inst, k, high, float)?;
+                    let neg = if high { v.neg_hi } else { v.neg };
+                    if neg >> k & 1 != 0 {
+                        let m = self.s.m.i32(0x8000);
+                        h = self.s.m.bin(c, Bin::Xor, h, m);
+                    }
+                    xs.push(self.bits_half(h));
+                }
+                let mut r = match op {
+                    "add_f16" => self.s.m.bin(c, Bin::Add, xs[0], xs[1]),
+                    "mul_f16" => self.s.m.bin(c, Bin::Mul, xs[0], xs[1]),
+                    _ => self.half_fma(xs[0], xs[1], xs[2]),
+                };
+                if v.clamp {
+                    r = self.half_saturate(r);
+                }
+                halves.push(self.half_bits(r));
+                continue;
+            }
             let mut xs = Vec::new();
             for k in 0..n {
                 let h = self.packed_src(inst, k, high, float)?;
@@ -12116,7 +12299,12 @@ impl<'a> Lower<'a> {
                 if v.clamp {
                     f = self.unary(7, f);
                 }
-                self.f16_narrow(f)
+                if matches!(op, "min_f16" | "max_f16") {
+                    // One of the halves (or a clamp's 0 or 1): exactly a half.
+                    self.f16_bits_exact(f)
+                } else {
+                    self.f16_narrow(f)
+                }
             } else {
                 let k16 = self.s.m.i32(16);
                 let sext = |l: &mut Self, x: V| {

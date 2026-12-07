@@ -231,6 +231,10 @@ pub(crate) mod flags {
     pub const ROVS: u64 = 1 << 18;
     pub const RESOURCE_HEAP: u64 = 1 << 30;
     pub const SAMPLER_HEAP: u64 = 1 << 31;
+    /// 16-bit types in the program, as native 16-bit operations
+    /// (LowPrecisionPresent with UseNativeLowPrecision; `SFI0`
+    /// Native16BitOps): `Lower::f16_bits_native`.
+    pub const NATIVE_16BIT: u64 = 1 << 5 | 1 << 23;
 }
 
 pub(crate) struct Types {
@@ -1188,6 +1192,9 @@ impl Shader {
         }
         if self.flags & flags::ATOMIC_HEAP64 != 0 {
             features |= 0x1000_0000;
+        }
+        if self.flags & flags::NATIVE_16BIT != 0 {
+            features |= 0x4_0000;
         }
         if self.flags & flags::RAYTRACING_TIER_1_1 != 0 {
             features |= 0x10_0000;

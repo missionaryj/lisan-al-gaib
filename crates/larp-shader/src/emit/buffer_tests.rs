@@ -826,7 +826,7 @@ mod gpu {
     #[test]
     fn f32_to_f16_rounds_to_nearest_even_on_the_host() {
         // v_cvt_f16_f32 v0, v1.
-        let shader = build_valu_cs(&[vop1(0x00A, 0, vgpr(1))]);
+        let shader = valu_cs_native16(&[vop1(0x00A, 0, vgpr(1))], false);
         let cases: Vec<[u32; 4]> = half_rounding_cases().into_iter().map(|x| [x, 0, 0, 0]).collect();
         let (mut wrong, mut checked) = (Vec::new(), 0);
         run_cases(&shader, &cases, |backend, [x, ..], got| {
@@ -841,14 +841,9 @@ mod gpu {
         eprintln!("f32 to f16: {checked} results checked ({} cases)", cases.len());
     }
 
-    /// `v_add_f16` of two halves gives the sum rounded to a half, nearest
-    /// even (the f32 sum of two halves is exact, so rounding it once is the
-    /// console's rounding of the exact sum). Normal and zero halves, as a
-    /// host may flush denormal inputs.
-    #[test]
-    fn f16_addition_rounds_its_sum_to_nearest_even_on_the_host() {
-        // v_add_f16 v0, v1, v2.
-        let shader = build_valu_cs(&[0x032 << 25 | 2 << 9 | u32::from(vgpr(1))]);
+    /// Pairs of normal and zero halves, as a host may flush denormal inputs,
+    /// and the ties of an addition.
+    fn half_addition_cases() -> Vec<[u32; 4]> {
         let normal = |h: u32| h & 0x7C00 != 0 && h & 0x7C00 != 0x7C00;
         let mut seed = 0x9E37_79B9u32;
         let mut cases = Vec::new();
@@ -864,6 +859,348 @@ mod gpu {
         // Ties: 1 + 2^-11 (between 1 and its next half), the largest half
         // plus half its spacing (to infinity), and an exact cancellation.
         cases.extend([[0x3C00, 0x1000, 0, 0], [0x3C01, 0x1000, 0, 0], [0x7BFF, 0x5000, 0, 0], [0x3C00, 0xBC00, 0, 0]]);
+        cases
+    }
+
+    /// `body` as [`build_valu_cs`] makes it, with f16 narrowing by the host's
+    /// `fptrunc` (`native`, `lower::native_f16`) or by the f32 and i32
+    /// operations; a native translation declares 16-bit operations (`SFI0`).
+    fn valu_cs_native16(body: &[u32], native: bool) -> HostShader {
+        let was = lower::TEST_NATIVE_F16.replace(Some(native));
+        let shader = build_valu_cs(body);
+        lower::TEST_NATIVE_F16.set(was);
+        let c = crate::dxbc::Container::parse(&shader.dxil).expect("a container");
+        let features = c.part(crate::dxbc::FourCC(*b"SFI0")).map_or(0, |p| u64::from_le_bytes(p.data[..8].try_into().unwrap()));
+        assert_eq!(features & 0x4_0000 != 0, native, "Native16BitOps in SFI0: {features:#x}");
+        shader
+    }
+
+    /// Whether `host` runs native 16-bit shader operations (`D3D12_OPTIONS4`).
+    fn native16(host: &Host) -> bool {
+        let mut o4 = D3D12_FEATURE_DATA_D3D12_OPTIONS4::default();
+        // SAFETY: a feature query with a valid out pointer of its size.
+        unsafe {
+            host.device
+                .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS4, (&raw mut o4).cast(), size_of_val(&o4) as u32)
+                .is_ok()
+                && o4.Native16BitShaderOpsSupported.as_bool()
+        }
+    }
+
+    /// [`run_cases`] on the backends that run native 16-bit operations (the
+    /// others skipped); how many ran.
+    fn run_cases_native16(shader: &HostShader, cases: &[[u32; 4]], mut check: impl FnMut(&str, [u32; 4], u32)) -> usize {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ran = 0;
+        // The card only: native 16-bit narrowing is a hardware host's (AMD's); WARP's own
+        // 16-bit products round overflow as if toward zero (65472 x 1.0009766 is 65504).
+        for (label, warp) in [("hardware", false)] {
+            let host = match device(warp) {
+                Ok(host) if native16(&host) => host,
+                Ok(_) => {
+                    eprintln!("{label}: no native 16-bit operations; skipped");
+                    continue;
+                }
+                Err(e) => {
+                    eprintln!("no SM 6.6 {label} device ({e}); skipped");
+                    continue;
+                }
+            };
+            let got = run(&host, shader, cases, None).unwrap_or_else(|e| panic!("{label}: {e}"));
+            for (case, got) in cases.iter().zip(got) {
+                check(label, *case, got);
+            }
+            ran += 1;
+        }
+        ran
+    }
+
+    /// Halves around every case of 16-bit arithmetic: both zeros, denormals
+    /// (the least, the largest, between), the least and largest normals,
+    /// ones, values whose sums and products tie, infinities and NaNs (quiet,
+    /// signalling, with a payload), both signs.
+    fn interesting_halves() -> Vec<u32> {
+        let mut hs = vec![
+            0x0000, 0x0001, 0x0002, 0x0155, 0x03FF, 0x0400, 0x0401, 0x07FF, 0x1000, 0x3555, 0x3BFF, 0x3C00, 0x3C01,
+            0x3E00, 0x4000, 0x4200, 0x5000, 0x57FF, 0x7000, 0x7BFE, 0x7BFF, 0x7C00, 0x7C01, 0x7D55, 0x7E00, 0x7FFF,
+        ];
+        let negative: Vec<u32> = hs.iter().map(|h| h | 0x8000).collect();
+        hs.extend(negative);
+        hs
+    }
+
+    /// Every pair of [`interesting_halves`] and 8,000 pairs of any halves.
+    fn half_pairs() -> Vec<[u32; 4]> {
+        let hs = interesting_halves();
+        let mut cases: Vec<[u32; 4]> = hs.iter().flat_map(|&a| hs.iter().map(move |&b| [a, b, 0, 0])).collect();
+        let mut seed = 0x1234_5679u32;
+        for _ in 0..8000 {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            cases.push([seed & 0xFFFF, seed >> 16, 0, 0]);
+        }
+        cases
+    }
+
+    /// The VOP2 16-bit operation `op` (`v0 = v1 op v2`) translated with native 16-bit
+    /// operations gives the same bits as translated without, on every pair of
+    /// [`half_pairs`], on each backend that runs native 16-bit operations; `exact`: and
+    /// a sum, difference or product its exact value rounded to nearest even.
+    fn native_matches_emulated(op: u32, name: &str, exact: Option<fn(f32, f32) -> f32>) {
+        let body = [op << 25 | 2 << 9 | u32::from(vgpr(1))];
+        let (emulated, native) = (valu_cs_native16(&body, false), valu_cs_native16(&body, true));
+        let cases = half_pairs();
+        let mut want = std::collections::HashMap::new();
+        run_cases(&emulated, &cases, |backend, [a, b, ..], got| {
+            want.insert((backend.to_owned(), a, b), got & 0xFFFF);
+        });
+        let nan = |h: u32| h & 0x7C00 == 0x7C00 && h & 0x3FF != 0;
+        let (mut wrong, mut nans, mut other_nan) = (Vec::new(), 0, 0);
+        let ran = run_cases_native16(&native, &cases, |backend, [a, b, ..], got| {
+            let got = got & 0xFFFF;
+            let emulated = want[&(backend.to_owned(), a, b)];
+            // A NaN for a NaN, whatever its payload and quiet bit (the host's 16-bit
+            // arithmetic passes a signalling NaN on as it is; the f32 path quiets it).
+            if nan(got) && nan(emulated) {
+                nans += 1;
+                other_nan += usize::from(got != emulated);
+                return;
+            }
+            let reference = exact.map(|f| half_nearest(f(half_value(a), half_value(b)).to_bits()));
+            if (got != emulated || reference.is_some_and(|r| got != r)) && wrong.len() < 20 {
+                wrong.push(format!("{backend}: {a:#06x}, {b:#06x} -> {got:#06x}, emulated {emulated:#06x}, exact {reference:x?}"));
+            }
+        });
+        assert!(wrong.is_empty(), "native {name}:
+{}", wrong.join("
+"));
+        eprintln!(
+            "native {name}: {} pairs on {ran} backends as emulated; {nans} NaN results, {other_nan} with other NaN bits",
+            cases.len()
+        );
+    }
+
+    /// `a * b + c` of three finite halves rounded once to a half, nearest even, by
+    /// exact integer arithmetic (units of 2^-48); `None` for a non-finite operand or an
+    /// exact zero (its sign is the arithmetic's rule, compared with the f32 path's).
+    fn half_fma_exact(a: u32, b: u32, c: u32) -> Option<u32> {
+        let units = |h: u32| -> Option<i128> {
+            let (sign, exp, frac) = (h >> 15 & 1, h >> 10 & 0x1F, i128::from(h & 0x3FF));
+            if exp == 0x1F {
+                return None;
+            }
+            let m = if exp == 0 { frac } else { (frac | 0x400) << (exp - 1) };
+            Some(if sign == 1 { -m } else { m })
+        };
+        let sum = units(a)? * units(b)? + (units(c)? << 24);
+        if sum == 0 {
+            return None;
+        }
+        let mag = sum.unsigned_abs();
+        let e = 127 - mag.leading_zeros() as i32 - 48;
+        let unit = (e - 10).max(-24);
+        let shift = (unit + 48) as u32;
+        let (q, rest, half) = (mag >> shift, mag & ((1u128 << shift) - 1), 1u128 << (shift - 1));
+        let q = q + u128::from(rest > half || (rest == half && q & 1 == 1));
+        let h = if unit == -24 { q } else { ((e + 14) as u128) * 1024 + q };
+        (if sum < 0 { 0x8000 } else { 0 } | h.min(0x7C00) as u32).into()
+    }
+
+    /// The halves of 6,000 triples for multiply-adds: any halves, and products near
+    /// a sum's rounding ties (operands with few significant bits).
+    fn half_triples() -> Vec<[u32; 3]> {
+        let hs = interesting_halves();
+        let mut seed = 0x0BAD_5EEDu32;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        let mut t = Vec::new();
+        for _ in 0..4000 {
+            let (x, y) = (next(), next());
+            t.push([x & 0xFFFF, x >> 16, y & 0xFFFF]);
+        }
+        for _ in 0..2000 {
+            let (x, y) = (next(), next());
+            // Short significands (low bits clear) in a middle exponent range: their
+            // products and sums tie often.
+            let short = |v: u32| (v & 0x83C0) | 0x3800;
+            t.push([short(x & 0xFFFF), short(x >> 16), hs[(y as usize) % hs.len()]]);
+        }
+        t
+    }
+
+    /// A native fused multiply-add of halves (VOP3 `v_fma_f16`, packed `v_pk_fma_f16`
+    /// both halves) gives the exact product-sum rounded once, nearest even, on every
+    /// finite triple; NaN for NaN and the f32 path's zero signs elsewhere.
+    #[test]
+    fn native_f16_fma_rounds_once_to_nearest_even() {
+        // v_fma_f16 v0, v1, v2, v3.
+        let fma = [0xD400_0000 | 0x34B << 16, 259 << 18 | 258 << 9 | 257];
+        // v_pk_fma_f16 v0, v1, v2, v3 (op_sel_hi on every source).
+        let pk = [0xCC00_0000 | 0x0E << 16 | 1 << 14, 3 << 27 | 259 << 18 | 258 << 9 | 257];
+        let triples = half_triples();
+        for (body, packed, name) in [(&fma, false, "v_fma_f16"), (&pk, true, "v_pk_fma_f16")] {
+            let (emulated, native) = (valu_cs_native16(body, false), valu_cs_native16(body, true));
+            // Packed: the low halves of v1..v3 one triple, the high halves the next.
+            let cases: Vec<[u32; 4]> = if packed {
+                triples
+                    .chunks(2)
+                    .filter(|p| p.len() == 2)
+                    .map(|p| [p[0][0] | p[1][0] << 16, p[0][1] | p[1][1] << 16, p[0][2] | p[1][2] << 16, 0])
+                    .collect()
+            } else {
+                triples.iter().map(|t| [t[0], t[1], t[2], 0]).collect()
+            };
+            let mut want = std::collections::HashMap::new();
+            run_cases(&emulated, &cases, |backend, case, got| {
+                want.insert((backend.to_owned(), case), got);
+            });
+            let nan = |h: u32| h & 0x7C00 == 0x7C00 && h & 0x3FF != 0;
+            let (mut wrong, mut checked, mut emulated_off) = (Vec::new(), 0, 0);
+            let ran = run_cases_native16(&native, &cases, |backend, case, got| {
+                let emu = want[&(backend.to_owned(), case)];
+                for half in 0..if packed { 2 } else { 1 } {
+                    let at = |w: u32| w >> (16 * half) & 0xFFFF;
+                    let (g, e) = (at(got), at(emu));
+                    let (a, b, c) = (at(case[0]), at(case[1]), at(case[2]));
+                    checked += 1;
+                    let ok = match half_fma_exact(a, b, c) {
+                        Some(r) => {
+                            emulated_off += usize::from(e != r);
+                            g == r
+                        }
+                        None => g == e || nan(g) && nan(e),
+                    };
+                    if !ok && wrong.len() < 20 {
+                        wrong.push(format!(
+                            "{backend}: {a:#06x} * {b:#06x} + {c:#06x} -> {g:#06x}, emulated {e:#06x}, exact {:x?}",
+                            half_fma_exact(a, b, c)
+                        ));
+                    }
+                }
+            });
+            assert!(wrong.is_empty(), "native {name}:\n{}", wrong.join("\n"));
+            eprintln!("native {name}: {checked} results on {ran} backends exact; the f32 path is off on {emulated_off}");
+        }
+    }
+
+    /// Packed native sums and products (`v_pk_add_f16`, `v_pk_mul_f16`) and packed
+    /// maximum and minimum narrowed exactly give the f32 path's bits, both halves.
+    #[test]
+    fn native_packed_f16_matches_the_emulated_one() {
+        let pairs = half_pairs();
+        let cases: Vec<[u32; 4]> = pairs
+            .chunks(2)
+            .filter(|p| p.len() == 2)
+            .map(|p| [p[0][0] | p[1][0] << 16, p[0][1] | p[1][1] << 16, 0, 0])
+            .collect();
+        let nan = |h: u32| h & 0x7C00 == 0x7C00 && h & 0x3FF != 0;
+        for (op, name) in [(0x0F, "v_pk_add_f16"), (0x10, "v_pk_mul_f16"), (0x11, "v_pk_min_f16"), (0x12, "v_pk_max_f16")] {
+            let body = [0xCC00_0000 | op << 16 | 1 << 14, 3 << 27 | 258 << 9 | 257];
+            let (emulated, native) = (valu_cs_native16(&body, false), valu_cs_native16(&body, true));
+            let mut want = std::collections::HashMap::new();
+            run_cases(&emulated, &cases, |backend, case, got| {
+                want.insert((backend.to_owned(), case), got);
+            });
+            let mut wrong = Vec::new();
+            let ran = run_cases_native16(&native, &cases, |backend, case, got| {
+                let emu = want[&(backend.to_owned(), case)];
+                for half in 0..2 {
+                    let (g, e) = (got >> (16 * half) & 0xFFFF, emu >> (16 * half) & 0xFFFF);
+                    if g != e && !(nan(g) && nan(e)) && wrong.len() < 20 {
+                        wrong.push(format!("{backend}: {case:x?} half {half} -> {g:#06x}, emulated {e:#06x}"));
+                    }
+                }
+            });
+            assert!(wrong.is_empty(), "native {name}:\n{}", wrong.join("\n"));
+            eprintln!("native {name}: {} words on {ran} backends as emulated", cases.len());
+        }
+    }
+
+    /// `body` translated with native 16-bit operations gives the bits it gives without,
+    /// on every case (both halves of `v0` with `packed`), a NaN for a NaN.
+    fn native_body_matches_emulated(body: &[u32], cases: &[[u32; 4]], packed: bool, name: &str) {
+        let (emulated, native) = (valu_cs_native16(body, false), valu_cs_native16(body, true));
+        let mut want = std::collections::HashMap::new();
+        run_cases(&emulated, cases, |backend, case, got| {
+            want.insert((backend.to_owned(), case), got);
+        });
+        let nan = |h: u32| h & 0x7C00 == 0x7C00 && h & 0x3FF != 0;
+        let mut wrong = Vec::new();
+        let ran = run_cases_native16(&native, cases, |backend, case, got| {
+            let emu = want[&(backend.to_owned(), case)];
+            for half in 0..if packed { 2 } else { 1 } {
+                let (g, e) = (got >> (16 * half) & 0xFFFF, emu >> (16 * half) & 0xFFFF);
+                if g != e && !(nan(g) && nan(e)) && wrong.len() < 20 {
+                    wrong.push(format!("{backend}: {case:x?} half {half} -> {g:#06x}, emulated {e:#06x}"));
+                }
+            }
+        });
+        assert!(wrong.is_empty(), "native {name}:\n{}", wrong.join("\n"));
+        eprintln!("native {name}: {} cases on {ran} backends as emulated", cases.len());
+    }
+
+    /// Clamped native sums, products and multiply-adds, and the three-way maximum,
+    /// minimum and median narrowed exactly, give the f32 path's bits.
+    #[test]
+    fn native_f16_clamped_and_three_way_match_the_emulated_ones() {
+        let pairs: Vec<[u32; 4]> = half_pairs();
+        let triples: Vec<[u32; 4]> = half_triples().iter().map(|t| [t[0], t[1], t[2], 0]).collect();
+        let packed: Vec<[u32; 4]> = triples
+            .chunks(2)
+            .filter(|p| p.len() == 2)
+            .map(|p| [p[0][0] | p[1][0] << 16, p[0][1] | p[1][1] << 16, p[0][2] | p[1][2] << 16, 0])
+            .collect();
+        // VOP3 (clamp: bit 15): v_mul_f16 v0, v1, v2 clamp; v_fma_f16 v0, v1, v2, v3 clamp.
+        let vop3 = |op: u32, clamp: bool, srcs: u32| [0xD400_0000 | op << 16 | u32::from(clamp) << 15, srcs];
+        let two = 258 << 9 | 257;
+        let three = 259 << 18 | two;
+        native_body_matches_emulated(&vop3(0x135, true, two), &pairs, false, "v_mul_f16 clamp");
+        native_body_matches_emulated(&vop3(0x34B, true, three), &triples, false, "v_fma_f16 clamp");
+        native_body_matches_emulated(&vop3(0x357, false, three), &triples, false, "v_med3_f16");
+        native_body_matches_emulated(&vop3(0x354, false, three), &triples, false, "v_max3_f16");
+        native_body_matches_emulated(&vop3(0x351, true, three), &triples, false, "v_min3_f16 clamp");
+        // VOP3P with clamp: v_pk_fma_f16, v_pk_mul_f16.
+        let pk = |op: u32, srcs: u32| [0xCC00_0000 | op << 16 | 1 << 15 | 1 << 14, 3 << 27 | srcs];
+        native_body_matches_emulated(&pk(0x0E, three), &packed, true, "v_pk_fma_f16 clamp");
+        native_body_matches_emulated(&pk(0x10, two), &packed, true, "v_pk_mul_f16 clamp");
+    }
+
+    #[test]
+    fn native_f16_addition_matches_the_emulated_one() {
+        native_matches_emulated(0x032, "v_add_f16", Some(|a, b| a + b));
+    }
+
+    #[test]
+    fn native_f16_subtraction_matches_the_emulated_one() {
+        native_matches_emulated(0x033, "v_sub_f16", Some(|a, b| a - b));
+        native_matches_emulated(0x034, "v_subrev_f16", Some(|a, b| b - a));
+    }
+
+    #[test]
+    fn native_f16_product_matches_the_emulated_one() {
+        native_matches_emulated(0x035, "v_mul_f16", Some(|a, b| a * b));
+    }
+
+    #[test]
+    fn native_f16_max_and_min_match_the_emulated_ones() {
+        native_matches_emulated(0x039, "v_max_f16", None);
+        native_matches_emulated(0x03a, "v_min_f16", None);
+    }
+
+    /// `v_add_f16` of two halves gives the sum rounded to a half, nearest
+    /// even (the f32 sum of two halves is exact, so rounding it once is the
+    /// console's rounding of the exact sum). Normal and zero halves, as a
+    /// host may flush denormal inputs.
+    #[test]
+    fn f16_addition_rounds_its_sum_to_nearest_even_on_the_host() {
+        // v_add_f16 v0, v1, v2.
+        let shader = valu_cs_native16(&[0x032 << 25 | 2 << 9 | u32::from(vgpr(1))], false);
+        let cases = half_addition_cases();
         let mut wrong = Vec::new();
         run_cases(&shader, &cases, |backend, [a, b, ..], got| {
             let want = half_nearest((half_value(a) + half_value(b)).to_bits());

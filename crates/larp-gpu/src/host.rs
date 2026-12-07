@@ -1938,6 +1938,23 @@ fn create() -> windows::core::Result<Host> {
         };
         let rdna2 = is_amd && crate::amdgen::rdna2_workarounds(generation, byte_offset_views);
         larp_shader::emit::set_host_rdna2(rdna2);
+        // f16 arithmetic and narrowing by the card's own 16-bit operations
+        // (`larp_shader::emit::native_f16`): opt-in with `LARP_NATIVE_F16=1`, on cards whose
+        // driver runs native 16-bit shader operations (`D3D12_OPTIONS4`). Checked bit for bit
+        // against the console's rounding on an RX 7700 XT only.
+        let native16 = {
+            let mut o4 = D3D12_FEATURE_DATA_D3D12_OPTIONS4::default();
+            device
+                .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS4, (&raw mut o4).cast(), size_of_val(&o4) as u32)
+                .is_ok()
+                && o4.Native16BitShaderOpsSupported.as_bool()
+        };
+        larp_shader::emit::set_host_native16(native16);
+        tracing::info!(
+            supported = native16,
+            used = larp_shader::emit::native_f16(),
+            "host device: native 16-bit operations for f16 narrowing (LARP_NATIVE_F16)"
+        );
         if is_amd {
             let driver = adapter
                 .as_ref()
