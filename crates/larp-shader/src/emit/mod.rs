@@ -458,11 +458,15 @@ pub fn differs_by_diagnostics(container: &[u8]) -> bool {
 /// The other form is the one a program falls back to when the first does not translate:
 /// a killed lane is no quad partner past the kill, so derivatives at the edge of an
 /// alpha-tested surface can differ.
-/// The pixel programs an AMD host translates with their killed lanes leaving at the kill
-/// when `LARP_NO_LIVE_QUADS` is not set: those device-removed reports name (two from
-/// larp's issue 353, one from larp-amd's issue 119 on an RX 6600), in order. Every such
-/// program (`all`) protects more, but its form makes AMD's driver compiler take hours on a
-/// first start (measured 6 December 2026: hours for all, under 5 minutes for this list).
+/// The pixel programs device-removed reports name (two from larp's issue 353, one from
+/// larp-amd's issue 119 on an RX 6600), in order: what `LARP_NO_LIVE_QUADS=list` takes on an
+/// AMD host, with the learned ones ([`NoLiveQuads::List`], upstream larp-amd's default).
+///
+/// Unset, an AMD host takes every such program ([`NoLiveQuads::ByHost`]). Upstream measured
+/// AMD's driver compiler taking hours on a first start for all of them (6 December 2026); on
+/// an RX 7700 XT with driver 32.0.32029 the other form compiled no slower (7 December 2026:
+/// 300 programs in 20.6 s against 22.7 s in the first form), and with every one in the other
+/// form the page faults stopped there as on the RX 6950 XT.
 const DEFAULT_NO_LIVE_QUADS: [u64; 3] = [0x43fc_2af1_f709_20f1, 0x59b1_ba49_4f18_c894, 0xc10e_7d95_d826_6d2a];
 
 /// Pixel programs an earlier run on this PC removed the device at (the program of the
@@ -491,7 +495,7 @@ pub fn host_is_amd_now() -> bool {
 }
 
 pub fn learned_takes(container: &[u8]) -> bool {
-    *no_live_quads() == NoLiveQuads::ByHost
+    *no_live_quads() == NoLiveQuads::List
         && lower::host_is_amd()
         && Container::parse(container).is_ok_and(|c| {
             let h = by_hash::hash(&c);
@@ -501,9 +505,11 @@ pub fn learned_takes(container: &[u8]) -> bool {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum NoLiveQuads {
-    /// Not set, or not readable: the programs of [`DEFAULT_NO_LIVE_QUADS`] on an AMD host,
-    /// none on another.
+    /// Not set, or not readable: every program on an AMD host, none on another.
     ByHost,
+    /// `list`: the programs of [`DEFAULT_NO_LIVE_QUADS`] and the learned ones
+    /// ([`LEARNED_NO_LIVE_QUADS`]) on an AMD host, none on another.
+    List,
     /// `0`, `off`, `none`.
     None,
     /// `1`, `on`, `all`.
@@ -518,6 +524,7 @@ fn parse_no_live_quads(value: Option<&str>) -> NoLiveQuads {
         "" => NoLiveQuads::ByHost,
         "0" | "off" | "none" => NoLiveQuads::None,
         "1" | "on" | "all" => NoLiveQuads::All,
+        "list" => NoLiveQuads::List,
         list => {
             let hash = |h: &str| (h.len() == 16).then(|| u64::from_str_radix(h, 16).ok()).flatten();
             let named: Option<Vec<u64>> = list.split(',').map(str::trim).filter(|h| !h.is_empty()).map(hash).collect();
@@ -538,7 +545,8 @@ impl NoLiveQuads {
     /// Whether the pixel program `hash` is translated with its killed lanes leaving at the kill.
     fn takes(&self, host_amd: bool, hash: u64) -> bool {
         match self {
-            NoLiveQuads::ByHost => host_amd && DEFAULT_NO_LIVE_QUADS.binary_search(&hash).is_ok(),
+            NoLiveQuads::ByHost => host_amd,
+            NoLiveQuads::List => host_amd && DEFAULT_NO_LIVE_QUADS.binary_search(&hash).is_ok(),
             NoLiveQuads::None => false,
             NoLiveQuads::All => true,
             NoLiveQuads::Named(named) => named.binary_search(&hash).is_ok(),
@@ -549,7 +557,9 @@ impl NoLiveQuads {
     /// the hosts and runs it changes nothing for stay as they were.
     fn key(&self, host_amd: bool) -> Option<String> {
         match self {
-            NoLiveQuads::ByHost => host_amd.then(|| {
+            // Every program, as `all` takes them: the same translations, the same key.
+            NoLiveQuads::ByHost => host_amd.then(|| "all".to_owned()),
+            NoLiveQuads::List => host_amd.then(|| {
                 DEFAULT_NO_LIVE_QUADS.iter().map(|h| format!("{h:016x}")).collect::<Vec<_>>().join(",")
             }),
             NoLiveQuads::None => None,
@@ -595,7 +605,7 @@ fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Re
     }
     let h = by_hash::hash(c);
     let takes = no_live_quads().takes(lower::host_is_amd(), h)
-        || (*no_live_quads() == NoLiveQuads::ByHost && lower::host_is_amd() && learned(h));
+        || (*no_live_quads() == NoLiveQuads::List && lower::host_is_amd() && learned(h));
     if takes && !structure::live_quad_sources(p).is_empty() {
         return structure::without_live_quads(|| translate_structured(c, native, p));
     }
@@ -1377,11 +1387,23 @@ mod no_live_quads_tests {
     const B: u64 = 0x43fc_2af1_f709_20f1;
 
     #[test]
-    fn unset_takes_the_default_list_on_an_amd_host_and_none_on_another() {
-        assert!(DEFAULT_NO_LIVE_QUADS.windows(2).all(|w| w[0] < w[1]), "the default list is searched: keep it in order");
+    fn unset_takes_every_program_on_an_amd_host_and_none_on_another() {
         for unset in [None, Some(""), Some("  ")] {
             let asked = parse_no_live_quads(unset);
             assert_eq!(asked, NoLiveQuads::ByHost);
+            for program in DEFAULT_NO_LIVE_QUADS.into_iter().chain([A + 1, 0]) {
+                assert!(asked.takes(true, program));
+                assert!(!asked.takes(false, program));
+            }
+        }
+    }
+
+    #[test]
+    fn list_takes_the_default_list_on_an_amd_host_and_none_on_another() {
+        assert!(DEFAULT_NO_LIVE_QUADS.windows(2).all(|w| w[0] < w[1]), "the default list is searched: keep it in order");
+        for list in ["list", " LIST "] {
+            let asked = parse_no_live_quads(Some(list));
+            assert_eq!(asked, NoLiveQuads::List, "{list:?}");
             for program in DEFAULT_NO_LIVE_QUADS {
                 assert!(asked.takes(true, program));
                 assert!(!asked.takes(false, program));
@@ -1431,11 +1453,14 @@ mod no_live_quads_tests {
         assert_eq!(key(None, false), None);
         assert_eq!(key(Some("0"), false), None);
         assert_eq!(key(Some("0"), true), None);
-        // An AMD host's default is its list, keyed as that list asked for is; `all` is another key.
-        assert_eq!(key(None, true).as_deref(), Some("43fc2af1f70920f1,59b1ba494f18c894,c10e7d95d8266d2a"));
-        assert_eq!(key(Some("c10e7d95d8266d2a,59b1ba494f18c894,43fc2af1f70920f1"), false), key(None, true));
+        // An AMD host's default takes every program, keyed as `all` is; `list` is keyed as
+        // that list asked for is.
+        assert_eq!(key(None, true).as_deref(), Some("all"));
         assert_eq!(key(Some("ALL"), false).as_deref(), Some("all"));
-        assert_ne!(key(Some("1"), true), key(None, true));
+        assert_eq!(key(Some("1"), true), key(None, true));
+        assert_eq!(key(Some("list"), true).as_deref(), Some("43fc2af1f70920f1,59b1ba494f18c894,c10e7d95d8266d2a"));
+        assert_eq!(key(Some("c10e7d95d8266d2a,59b1ba494f18c894,43fc2af1f70920f1"), false), key(Some("list"), true));
+        assert_eq!(key(Some("list"), false), None);
         // A list is keyed by its programs, however it is written.
         let list = key(Some("c10e7d95d8266d2a,43fc2af1f70920f1"), true);
         assert_eq!(list.as_deref(), Some("43fc2af1f70920f1,c10e7d95d8266d2a"));
@@ -1443,7 +1468,7 @@ mod no_live_quads_tests {
         assert_ne!(list, key(Some("all"), true));
         assert_ne!(key(Some("c10e7d95d8266d2a"), true), list);
         // What is keyed takes programs, and what is not keyed takes none.
-        for value in [None, Some("0"), Some("all"), Some("c10e7d95d8266d2a"), Some("junk")] {
+        for value in [None, Some("0"), Some("all"), Some("list"), Some("c10e7d95d8266d2a"), Some("junk")] {
             for amd in [false, true] {
                 let asked = parse_no_live_quads(value);
                 let takes_some = asked.takes(amd, A) || asked.takes(amd, B);

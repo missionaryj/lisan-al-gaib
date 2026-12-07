@@ -80,3 +80,12 @@ inherits = "release"
 # folder beside release and diag.
 [profile.tracy]
 inherits = "release"
+
+# The Zen 4 build (lisan al gaib): release with fat LTO and one codegen unit,
+# compiled for Ryzen 7000 and newer (`target-cpu=znver4`, AVX-512) by
+# `tools/build-zen4.ps1`. Its larp.exe does not start on processors without
+# AVX-512; the plain release build runs everywhere.
+[profile.zen4]
+inherits = "release"
+lto = "fat"
+codegen-units = 1

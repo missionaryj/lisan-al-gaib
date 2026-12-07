@@ -30,12 +30,13 @@ targets the reference machine:
 | Heap dedup: of the ~12 MB the title re-announces each frame, only changed 4 KiB pages go up, compared outside the feed lock (opt-in `RUST_HEAP_DEDUP=1`) | Removes the feed-lock contention seen in kernel profiles | Here; part of larp-amd#248 |
 | Frame-time log (`RUST_FRAME_TIMES=<csv>`), `frametimes_summary.py`, `profile_sampler.ps1` | Measuring tools | Here; part of larp-amd#248 |
 | Frame generation presented by the pacer alone; 3 swap-chain buffers (`LARP_SWAP_BUFFERS` 2–4); a frame-generation line in release logs | Even pacing with FSR frame gen 2x: median 15.8 ms between shown pictures, none under 8 or over 25 ms; the title's present no longer waits on ours | Here; also sent upstream as [larp-amd#384](https://github.com/iceboerg00/larp-amd/pull/384) |
+| Crash-safe pixel shaders (no "live quads") for every affected shader by default on AMD (`LARP_NO_LIVE_QUADS`; `list` gives upstream's three-shader default) | Against the RDNA GPU page-fault device removals (`0x887A0006`, larp-amd issue 253); compiles no slower on an RX 7700 XT | Here |
+| Shader pipeline compiling on every logical processor by default, at most one worker per 2 GB of RAM (`LARP_PRELOAD_THREADS`) | First compilation about 16 min instead of about 26 on the 7700X | Here |
+| `zen4` build profile and `tools/build-zen4.ps1`: fat LTO, one codegen unit, `target-cpu=znver4` | For Ryzen 7000 and newer only (needs AVX-512); the plain release build runs everywhere | Here; being measured |
 
 Planned, in rough order. Nothing below is done yet:
 
-- Crash-safe pixel shaders (no "live quads") by default on AMD, against the RDNA page-fault device removals (larp-amd issue 253).
-- Shader pipeline compiling on every thread by default.
-- A release build for Zen 4 (`target-cpu=znver4`, fat LTO, one codegen unit), then profile-guided.
+- A profile-guided (PGO) Zen 4 build.
 - Fewer GPU idle gaps between the layer's submissions, and frame generation's work moved onto the second, idle queue.
 
 ---
@@ -55,6 +56,14 @@ Visual Studio 2022 C++ Build Tools, and the Windows 10/11 SDK (`dxc.exe`).
 ```powershell
 cargo build --release -p larp
 # then copy target\release\larp.exe into your runtime folder's bin\
+```
+
+For Ryzen 7000 (Zen 4) and newer, the tuned build (it does not start on
+processors without AVX-512):
+
+```powershell
+.\tools\build-zen4.ps1
+# then copy target\x86_64-pc-windows-msvc\zen4\larp.exe into bin\
 ```
 
 ## Reporting bugs

@@ -1622,8 +1622,13 @@ fn next(index: usize, workers: usize) -> Option<(Arc<Pending>, bool)> {
     }
 }
 
-/// How many workers make pipelines: three quarters of the logical
-/// processors, 2 to 24. A worker is busy for the whole of a compile (the
+/// How many workers make pipelines: one per logical processor (lisan al
+/// gaib; upstream takes three quarters), at most one per 2 GB of installed
+/// memory (a compiling worker adds about 0.5 GB to the process), 2 to 32.
+/// The workers run below the title's threads, so the title keeps its
+/// processors in play. On a Ryzen 7 7700X (16 threads, 32 GB) the first
+/// compilation took about 16 minutes with 16 workers against about 26 with
+/// 12 (7 December 2026). A worker is busy for the whole of a compile (the
 /// driver's compiler runs on the calling thread), and the whole set is
 /// made while the title stands at its menu ([`holding_input`]), where it
 /// has little to do itself. On a 32-thread PC (16 cores) the
@@ -1644,11 +1649,32 @@ fn worker_count() -> usize {
         Some("medium" | "med") => (logical / 2).max(2),
         Some("high") => (logical * 3 / 4).clamp(2, 24),
         Some("max" | "full") => logical.clamp(2, 32),
-        Some(n) => n.parse::<usize>().ok().map(|v| v.clamp(1, 32)).unwrap_or((logical * 3 / 4).clamp(2, 24)),
-        None => (logical * 3 / 4).clamp(2, 24),
+        Some(n) => n.parse::<usize>().ok().map(|v| v.clamp(1, 32)).unwrap_or_else(|| default_workers(logical)),
+        None => default_workers(logical),
     };
-    tracing::info!(workers, "host pipeline workers: started");
+    tracing::info!(workers, logical, "host pipeline workers: started");
     workers
+}
+
+/// [`worker_count`] unset: every logical processor, at most one per 2 GB of
+/// installed memory, 2 to 32.
+fn default_workers(logical: usize) -> usize {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: plain data the call fills in.
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: a sized structure.
+    let by_memory = if unsafe { GlobalMemoryStatusEx(&mut m) } != 0 {
+        usize::try_from(m.ullTotalPhys >> 31).unwrap_or(usize::MAX)
+    } else {
+        usize::MAX
+    };
+    workers_for(logical, by_memory)
+}
+
+/// Every logical processor, at most `by_memory` (one per 2 GB), 2 to 32.
+fn workers_for(logical: usize, by_memory: usize) -> usize {
+    logical.min(by_memory).clamp(2, 32)
 }
 
 /// Starts the workers ([`worker_count`]) on first use.
@@ -1914,6 +1940,18 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_workers_take_every_thread_up_to_one_per_2_gb() {
+        // Ryzen 7 7700X, 32 GB: all 16 threads.
+        assert_eq!(workers_for(16, 32 >> 1), 16);
+        // 32 threads with 16 GB: one per 2 GB.
+        assert_eq!(workers_for(32, 16 >> 1), 8);
+        // Never under 2 nor over 32.
+        assert_eq!(workers_for(1, usize::MAX), 2);
+        assert_eq!(workers_for(4, 1), 2);
+        assert_eq!(workers_for(64, usize::MAX), 32);
+    }
 
     #[test]
     fn parse_wait_budget_handles_opt_in_values() {
