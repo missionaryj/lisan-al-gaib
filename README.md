@@ -32,7 +32,7 @@ targets the reference machine:
 | Frame generation presented by the pacer alone; 3 swap-chain buffers (`LARP_SWAP_BUFFERS` 2–4); a frame-generation line in release logs | Even pacing with FSR frame gen 2x: median 15.8 ms between shown pictures, none under 8 or over 25 ms; the title's present no longer waits on ours | Here; also sent upstream as [larp-amd#384](https://github.com/iceboerg00/larp-amd/pull/384) |
 | Crash-safe pixel shaders (no "live quads") for every affected shader by default on AMD (`LARP_NO_LIVE_QUADS`; `list` gives upstream's three-shader default) | Against the RDNA GPU page-fault device removals (`0x887A0006`, larp-amd issue 253); compiles no slower on an RX 7700 XT | Here |
 | Shader pipeline compiling on every logical processor by default, at most one worker per 2 GB of RAM (`LARP_PRELOAD_THREADS`) | First compilation about 16 min instead of about 26 on the 7700X | Here |
-| `zen4` build profile and `tools/build-zen4.ps1`: fat LTO, one codegen unit, `target-cpu=znver4` | For Ryzen 7000 and newer only (needs AVX-512); the plain release build runs everywhere | Here; being measured |
+| `zen4` build profile and `tools/build-zen4.ps1`: fat LTO, one codegen unit, `target-cpu=znver4` | No measurable change in gameplay (37.1 → 37.5 fps, within run-to-run noise): the game is GPU-bound on this machine. For Ryzen 7000 and newer only (needs AVX-512); the plain release build runs everywhere | Here |
 
 Planned, in rough order. Nothing below is done yet:
 
