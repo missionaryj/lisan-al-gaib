@@ -551,7 +551,8 @@ impl Drop for Context {
         // context off first to flush its replacement swap chain's work,
         // which there is none of here.
         // SAFETY: a context the runtime made.
-        let result = unsafe { (api.destroy)(&mut self.handle, std::ptr::null()) };
+        // Traced as its making is, so the tracer's sum for the contexts is what they hold now.
+        let result = { let _vt = crate::vramtrace::scope(crate::vramtrace::Site::Ffx); unsafe { (api.destroy)(&mut self.handle, std::ptr::null()) } };
         if result != OK {
             tracing::warn!(result, "FSR frame generation: the context could not be destroyed");
         }

@@ -58,7 +58,7 @@ const NAMES: [&str; SITES] = [
     "reserved buffers",
     "tile mappings",
     "swap chain",
-    "FidelityFX contexts",
+    "FidelityFX contexts (made and destroyed)",
     "streamed textures (the allocator's heaps)",
 ];
 

@@ -471,6 +471,7 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
         },
         crate::cardmem::line(&a, kept)
     );
+    tracing::info!("the layer's heaps of placed buffers, MB: {}", crate::heaps::line());
 }
 
 /// `LARP_MEM_LINE` set: the account's line is written at info level, so a
