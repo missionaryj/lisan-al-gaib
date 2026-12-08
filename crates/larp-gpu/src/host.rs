@@ -7197,13 +7197,21 @@ impl Host {
     /// left the registry.
     fn texture_send(&self, number: u64) {
         let _zone = larp_tracy::zone!("texture_send");
+        // Each part's time, said for a slow stage (below).
+        let began = std::time::Instant::now();
+        let (made_before, making_before) = crate::texevents::made_so_far();
         // The mip handles' first: a handle's slots are made again after its
         // texture's copies, under the same holds.
-        self.mips_send(number);
+        let mip_ops = self.mips_send(number);
+        let after_mips = std::time::Instant::now();
+        let mut drained_counts = [0usize; 3];
         if let Some(drained) = crate::texevents::take() {
+            drained_counts = [drained.uploads.len(), drained.mirrors.len(), drained.unbind.len()];
             self.texture_drain(number, drained);
         }
+        let after_drain = std::time::Instant::now();
         let due = crate::texevents::due();
+        let due_count = due.len();
         if !due.is_empty() {
             let began = std::time::Instant::now();
             for handle in due {
@@ -7226,6 +7234,36 @@ impl Host {
                     || "by the end of a linger".to_string(),
                 );
                 crate::texevents::nulled();
+            }
+        }
+        let took = began.elapsed();
+        if took >= std::time::Duration::from_millis(15) {
+            static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let nth = SAID.fetch_add(1, Ordering::Relaxed) + 1;
+            if nth <= 40 || nth.is_power_of_two() {
+                let (made, making) = crate::texevents::made_so_far();
+                let ms = |a: std::time::Instant, b: std::time::Instant| b.saturating_duration_since(a).as_secs_f64() * 1e3;
+                let [uploads, mirrors, unbind] = drained_counts;
+                tracing::info!(
+                    ms = format_args!("{:.1}", took.as_secs_f64() * 1e3),
+                    mips_ms = format_args!("{:.1}", ms(began, after_mips)),
+                    mip_ops,
+                    drain_ms = format_args!("{:.1}", ms(after_mips, after_drain)),
+                    uploads,
+                    mirrors,
+                    unbind,
+                    flips_and_lingered_ms = format_args!("{:.1}", ms(after_drain, std::time::Instant::now())),
+                    flips = due_count,
+                    textures_made = format_args!(
+                        "thread {} drain {} slot {}",
+                        made[0] - made_before[0],
+                        made[1] - made_before[1],
+                        made[2] - made_before[2]
+                    ),
+                    making_ms = format_args!("{:.1}", making.saturating_sub(making_before) as f64 / 1e3),
+                    nth,
+                    "texture_send: a slow one"
+                );
             }
         }
     }
@@ -7337,15 +7375,17 @@ impl Host {
     /// showing the handle are made again ([`crate::texevents::hold`] keeps
     /// each on its old texture until the new one's copies run before every
     /// list that can read it).
-    fn mips_send(&self, number: u64) {
+    /// Returns how many ops it sent.
+    fn mips_send(&self, number: u64) -> usize {
         use crate::mips::Op;
         use crate::texevents::Hosted;
         // The kept textures' look at the card's memory, once a submission.
         crate::mips::submission();
         let ops = crate::mips::take();
         if ops.is_empty() {
-            return;
+            return 0;
         }
+        let op_count = ops.len();
         let _zone = larp_tracy::zone!("mips: the handles' copies");
         struct Seen {
             hosted: std::sync::Arc<Hosted>,
@@ -7481,6 +7521,7 @@ impl Host {
                 crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
             }
         }
+        op_count
     }
 
     /// Ahead of submission `number`'s lists: the uploads of
@@ -12989,7 +13030,17 @@ impl Meter {
         let now = std::time::Instant::now();
         if let Some(before) = self.presented.replace(now) {
             self.intervals.push((now - before).as_micros().min(u128::from(u32::MAX)) as u32);
-            crate::frametimes::note(now, now - before);
+            if crate::frametimes::on() {
+                let [compiled, loaded, _, _] = crate::pipeline::host_counts();
+                crate::frametimes::note(now, now - before, [
+                    SUBMISSION_US[0].load(Ordering::Relaxed),
+                    SUBMISSION_US[1].load(Ordering::Relaxed),
+                    PREPARING[0].load(Ordering::Relaxed),
+                    crate::draw::drawn(),
+                    compiled,
+                    loaded,
+                ]);
+            }
         }
         #[cfg(feature = "diagnostics")]
         tracing::trace!(target: "larp_gpu::frame", token = crate::frame::current(), "present: counted");

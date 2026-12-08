@@ -12,7 +12,9 @@
 //! began.
 //! A reader of the trace finds the frames by "the title's present".
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 use larp_tracy::Zone;
 
 /// A place or stage that has a zone.
@@ -87,6 +89,47 @@ pub(crate) enum Kind {
 thread_local! {
     /// The zone of the stage this thread is in.
     static STAGE: RefCell<Option<Zone>> = const { RefCell::new(None) };
+    /// The place or stage this thread is timed in, and since when
+    /// ([`timed`]).
+    static TIMED: Cell<Option<(usize, Instant)>> = const { Cell::new(None) };
+}
+
+/// How many places there are.
+pub(crate) const PLACES: usize = Place::FrameWait as usize + 1;
+
+/// Short names of the places, in order, for the frame-time log's columns.
+pub(crate) const NAMES: [&str; PLACES] = [
+    "lock", "plan", "blocked", "sweep", "begin", "ask_once", "steps", "preludes", "flush", "snapshots",
+    "pieces_send", "texture_send", "small_send", "card_before", "execute", "after", "sync", "queue", "join",
+    "most", "land", "release", "present", "signal", "wait", "frame_wait",
+];
+
+/// µs spent in each place or stage since the start, by any thread (only
+/// while frame times are logged: [`timed`]).
+static SPENT: [AtomicU64; PLACES] = [const { AtomicU64::new(0) }; PLACES];
+
+/// Where each place's time stands now.
+pub(crate) fn spent() -> [u64; PLACES] {
+    std::array::from_fn(|i| SPENT[i].load(Ordering::Relaxed))
+}
+
+/// Whether places and stages are timed: when frame times are logged, which
+/// write each frame's time in each (`crate::frametimes`).
+fn timed() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(crate::frametimes::on)
+}
+
+/// Ends this thread's timed place or stage now, adding its time, and
+/// returns it; `next` (if any) is timed from now.
+fn time_to(next: Option<usize>) -> Option<(usize, Instant)> {
+    let now = Instant::now();
+    let was = TIMED.with(|t| t.replace(next.map(|n| (n, now))));
+    if let Some((i, since)) = was {
+        SPENT[i].fetch_add(now.saturating_duration_since(since).as_micros() as u64, Ordering::Relaxed);
+    }
+    was
 }
 
 fn of(place: Place) -> Zone {
@@ -129,30 +172,39 @@ fn of(place: Place) -> Zone {
 pub(crate) struct Opened {
     zone: Option<Zone>,
     outer: Option<Zone>,
+    /// Whether it is timed, and the place or stage it interrupted.
+    timed: bool,
+    timed_outer: Option<usize>,
 }
 
 /// In `place` until the guard goes.
 pub(crate) fn enter(place: Place) -> Opened {
+    let (timed, timed_outer) = if timed() { (true, time_to(Some(place as usize)).map(|(i, _)| i)) } else { (false, None) };
     if !larp_tracy::ON {
-        return Opened { zone: None, outer: None };
+        return Opened { zone: None, outer: None, timed, timed_outer };
     }
     let zone = of(place);
     let outer = STAGE.with(|s| s.take());
-    Opened { zone: Some(zone), outer }
+    Opened { zone: Some(zone), outer, timed, timed_outer }
 }
 
 /// `Host::submit` until the guard goes: its first stage is the lock.
 pub(crate) fn submission() -> Opened {
+    let (timed, timed_outer) =
+        if timed() { (true, time_to(Some(Place::Lock as usize)).map(|(i, _)| i)) } else { (false, None) };
     if !larp_tracy::ON {
-        return Opened { zone: None, outer: None };
+        return Opened { zone: None, outer: None, timed, timed_outer };
     }
     let zone = larp_tracy::zone!("submission");
     let outer = STAGE.with(|s| s.replace(Some(of(Place::Lock))));
-    Opened { zone: Some(zone), outer }
+    Opened { zone: Some(zone), outer, timed, timed_outer }
 }
 
 impl Drop for Opened {
     fn drop(&mut self) {
+        if self.timed {
+            time_to(self.timed_outer);
+        }
         if !larp_tracy::ON {
             return;
         }
@@ -167,6 +219,9 @@ impl Drop for Opened {
 
 /// The next stage of a submission (or the next part of a place).
 pub(crate) fn to(place: Place) {
+    if timed() && TIMED.with(Cell::get).is_some() {
+        time_to(Some(place as usize));
+    }
     if !larp_tracy::ON {
         return;
     }

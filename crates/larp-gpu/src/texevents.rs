@@ -489,6 +489,14 @@ static RETIRED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// (must be 0).
 static MADE_BY: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 static NOT_MADE: AtomicU64 = AtomicU64::new(0);
+/// µs spent making registry host textures, by anyone.
+static MAKING_US: AtomicU64 = AtomicU64::new(0);
+
+/// Registry host textures made by each [`Maker`] so far, and µs spent
+/// making them (any maker), for `Host::texture_send`'s slow-stage line.
+pub(crate) fn made_so_far() -> ([u64; 3], u64) {
+    (std::array::from_fn(|i| MADE_BY[i].load(Relaxed)), MAKING_US.load(Relaxed))
+}
 static MADE_UNLIKE: AtomicU64 = AtomicU64::new(0);
 
 /// Who needed a registry texture first and so made it.
@@ -576,7 +584,10 @@ impl Hosted {
             .get_or_init(|| {
                 let _zone = larp_tracy::zone!("texture events: a host texture for the placement");
                 let host = crate::host::host()?;
-                let Some(texture) = crate::resource::placed_host_texture(&self.title) else {
+                let began = std::time::Instant::now();
+                let texture = crate::resource::placed_host_texture(&self.title);
+                MAKING_US.fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+                let Some(texture) = texture else {
                     NOT_MADE.fetch_add(1, Relaxed);
                     return None;
                 };
