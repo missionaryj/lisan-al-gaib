@@ -190,6 +190,19 @@ pub fn run(
     // operations, so `LARP_NATIVE_F16=1` takes effect as it does on such a card.
     if std::env::var("LARP_HOST_NATIVE16").is_ok_and(|v| v.trim() == "1") {
         larp_shader::emit::set_host_native16(true);
+        // As the runtime: native 16-bit operations where the AMD driver runs them.
+        if std::env::var("LARP_HOST_AMD").is_ok_and(|v| v.trim() == "1") {
+            larp_shader::emit::half_convert::set_native_ops(true);
+        }
+    }
+    // `LARP_HOST_MIN_MAX=1`: as on a card whose 16-bit min and max matched the console's
+    // in the runtime's probe (RX 7000 does).
+    if std::env::var("LARP_HOST_MIN_MAX").is_ok_and(|v| v.trim() == "1") {
+        larp_shader::emit::half_convert::set_native_min_max(true);
+    }
+    // `LARP_HOST_RDNA4=1`: translate for an RDNA 4 card.
+    if std::env::var("LARP_HOST_RDNA4").is_ok_and(|v| v.trim() == "1") {
+        larp_shader::emit::set_host_rdna4(true);
     }
     let dll = validate.then(Validator::default_path).flatten();
     if validate {

@@ -393,6 +393,34 @@ impl Module {
         }
     }
 
+    /// Whether `v`, through bitcasts, `|x|` and `-x`, is a float divide's result or
+    /// `dx.op` Exp, Log, Sqrt or Rsqrt's (21, 23, 24, 25): the values a finite input
+    /// turns into ±inf or NaN (`1 / 0`, `log 0`, `sqrt -1`).
+    /// Whether `v` comes, through bitcasts and negation (`0 - x`), from an operation that can
+    /// make an infinity or NaN from finite inputs: a division (float or integer: bitcode's
+    /// `sdiv` code is `fdiv` too, so reciprocals among them) or `dx.op.unary` exp, log,
+    /// sqrt or rsqrt (21, 23, 24, 25), under an `FAbs` (6) or not.
+    /// What the guarded legacy multiply keeps its `0 * x = +0` guard for.
+    pub fn from_inf_source(&self, mut v: V) -> bool {
+        for _ in 0..8 {
+            let V::Inst(i) = v else { return false };
+            match &self.insts[i as usize].op {
+                Op::Cast(Cast::Bitcast, x) => v = *x,
+                Op::Bin(Bin::SDiv | Bin::UDiv, ..) => return true,
+                Op::Bin(Bin::Sub, z, x) if self.float_value(*z).is_some_and(|f| f == 0.0) => v = *x,
+                Op::Call(f, args) if self.funcs[*f as usize].name.starts_with("dx.op.unary.") => {
+                    match args.first().and_then(|&a| self.int_value(a)) {
+                        Some(6) => v = args[1],
+                        Some(21 | 23 | 24 | 25) => return true,
+                        _ => return false,
+                    }
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
     /// The value of an f32 constant; `None` for anything else.
     pub fn float_value(&self, v: V) -> Option<f32> {
         match v {

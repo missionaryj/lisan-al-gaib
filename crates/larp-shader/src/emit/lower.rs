@@ -2153,11 +2153,41 @@ pub(super) fn host_is_amd() -> bool {
 /// guard: off by default (opt-in via `LARP_FAST_LEGACY_MUL=1`), since plain
 /// `fmul` turns `0 * inf` and `0 * NaN` into `NaN` rather than `+0`.
 pub(super) fn fast_legacy_mul() -> bool {
-    match std::env::var("LARP_FAST_LEGACY_MUL").ok().as_deref().map(str::trim) {
-        Some("1") => true,
-        _ => false,
-    }
+    legacy_mul_mode() == LegacyMul::Plain
 }
+
+/// `LARP_FAST_LEGACY_MUL=guarded`: a legacy multiply is a plain IEEE multiply unless a
+/// source comes straight from a divide (a reciprocal), exp, log, sqrt or rsqrt
+/// ([`super::bitcode::Module::from_inf_source`]), the values a finite input makes
+/// ±inf or NaN, where it keeps the exact `0 * x = +0` guard (`x * rcp(y)` with
+/// `x = y = 0` stays 0). The console's compiler made nearly every multiply a legacy
+/// one where fast math let it (pixel 4cde9067: 1,063 legacy against 4 plain, beside
+/// 1,090 plain IEEE fmas), so elsewhere the guard only costs code: 18-30% of the
+/// heaviest shaders' (RGA, gfx1101).
+pub(super) fn guarded_legacy_mul() -> bool {
+    legacy_mul_mode() == LegacyMul::Guarded
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum LegacyMul {
+    Exact,
+    Plain,
+    Guarded,
+}
+
+/// `LARP_FAST_LEGACY_MUL`: `0` exact, `1` plain, `guarded` ([`guarded_legacy_mul`]).
+pub(super) fn legacy_mul_mode() -> LegacyMul {
+    static MODE: std::sync::OnceLock<LegacyMul> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("LARP_FAST_LEGACY_MUL").ok().as_deref().map(str::trim) {
+        Some("1") => LegacyMul::Plain,
+        Some("0") => LegacyMul::Exact,
+        Some("guarded") => LegacyMul::Guarded,
+        _ => LEGACY_MUL_DEFAULT,
+    })
+}
+
+/// [`legacy_mul_mode`] when `LARP_FAST_LEGACY_MUL` is not set.
+const LEGACY_MUL_DEFAULT: LegacyMul = LegacyMul::Exact;
 
 /// Whether BVH builder (`is_spilled`) atomic instructions emit a UAV device
 /// memory fence (`dx.op.barrier(2)`): on by default on AMD GPUs (port of
@@ -5640,7 +5670,9 @@ impl<'a> Lower<'a> {
         if self.same_fsrc(inst, 0, 1) {
             return self.s.m.bin(c, Bin::Mul, a, a);
         }
-        if fast_legacy_mul() {
+        if fast_legacy_mul()
+            || guarded_legacy_mul() && !self.s.m.from_inf_source(a) && !self.s.m.from_inf_source(b)
+        {
             return self.s.m.bin(c, Bin::Mul, a, b);
         }
         let m = self.s.m.bin(c, Bin::Mul, a, b);
