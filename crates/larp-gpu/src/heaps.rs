@@ -197,6 +197,11 @@ impl Heap {
     }
 }
 
+// SAFETY: D3D12 heaps are free-threaded. A released heap has every piece free,
+// so nothing writes through `span`'s mapping any more, and dropping it on
+// another thread only releases the driver objects.
+unsafe impl Send for Heap {}
+
 #[derive(Default)]
 struct Pool {
     /// By number; `None`: released, the number free for the next heap made.

@@ -77,7 +77,15 @@ use windows::core::Interface;
 const TILE: u64 = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES as u64;
 
 /// How long a mapped chunk stands with no user before it is unmapped, in microseconds.
-const IDLE_US: u64 = 2_000_000;
+///
+/// 30 s, not the 2 s it was: an unmap is an `UpdateTileMappings` on the
+/// graphics queue that every copy-queue send then waits for
+/// (`Host::copies_behind_tiles`), and at 2 s a structure freed and rebuilt, or
+/// a piece of streamed geometry released and taken again a few seconds later,
+/// paid two mappings and two cross-queue waits for it. Memory held for the
+/// extra half minute is memory the card's budget already counted while the
+/// chunk was mapped.
+const IDLE_US: u64 = 30_000_000;
 
 /// What a buffer is for, for the counts.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -288,6 +296,28 @@ impl Sparse {
     /// whole.
     pub(crate) fn new(size: u64, chunk: u64, state: D3D12_RESOURCE_STATES, class: Class) -> Option<Arc<Sparse>> {
         let host = crate::host::host()?;
+        // Streamed geometry on a card with room for it: whole, not mapped. A
+        // piece taken or given back is an `UpdateTileMappings` on the graphics
+        // queue that the copy queue then waits for
+        // (`Host::copies_behind_tiles`), so each one stalls both queues; the
+        // profile had 62.6 and 123.8 ms stretches of "a submission sent and
+        // not begun, behind a wait for the copy queue" at the moments the
+        // title streams a new part of the map in. `pieces` makes the buffer
+        // whole when this answers `None`, which is the path a card without
+        // tiled resources already takes.
+        if class == Class::Geometry
+            && crate::perf_flags::geometry_whole()
+            && host.adapter_memory() >= crate::perf_flags::GEOMETRY_WHOLE_VRAM
+        {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::info!(
+                    "streamed geometry: its buffers are whole in the card's memory, not mapped tile by tile (the card \
+                     has the room; LARP_GEOMETRY_WHOLE=0 maps them as before)"
+                );
+            });
+            return None;
+        }
         if tier(&host.device) < class.tier() || chunk == 0 || !chunk.is_multiple_of(TILE) {
             return None;
         }

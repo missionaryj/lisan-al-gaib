@@ -201,6 +201,10 @@ struct Heap {
     end: usize,
     /// Its copy, the fed heap (`Shadow::fed`), which holds the card buffer.
     shadow: Arc<Shadow>,
+    /// The CPU mapping of the card buffer, where the title's bytes are written
+    /// straight into the card's memory (0: not mapped, and every announcement
+    /// is staged through upload arenas and copied up the copy queue).
+    mapped: usize,
 }
 
 /// What the feed holds, under one lock: an announcement takes its bytes and
@@ -212,10 +216,23 @@ struct Heap {
 /// submission takes this lock ([`send`]). Where a range needs upload memory
 /// not yet made, the announcement lets the lock go, has it made, takes the
 /// lock again and goes on from that range ([`written`], [`fill`]).
+/// Maximum byte gap between two dirty ranges in the fed heap bridged into a
+/// single contiguous upload copy (only outside `ever_cards_own`).
+const COALESCE_GAP: usize = 4096;
+/// Maximum size of a gap-bridged span so coalescing stays inside reusable
+/// staging arenas (`ARENA_PIECE_MOST` = 4 MiB).
+const COALESCE_SPAN_MAX: usize = 2 << 20;
+
 struct Feed {
     heap: Option<Heap>,
     queued: Vec<Queued>,
     staging: Staging,
+    /// CPU mirror of the fed heap (`LARP_HEAP_COALESCE`): announcements copy
+    /// bytes here and record dirty byte intervals in `dirty`, which are sorted,
+    /// deduplicated and coalesced into contiguous staging uploads at send time.
+    mirror: Option<Vec<u8>>,
+    /// Unstaged dirty byte ranges `(from_off, to_off)` relative to `heap.start`.
+    dirty: Vec<(usize, usize)>,
     /// The ranges the card alone writes, `[from, to)`, sorted and apart
     /// ([`cards_own`]).
     cards_own: Vec<(usize, usize)>,
@@ -228,6 +245,9 @@ struct Feed {
     /// ([`send_big`]), and the next one's number.
     reserving: Vec<Reservation>,
     next_reservation: u64,
+    /// Union of every `cards_own` range ever observed (sorted and apart): gap
+    /// bridging never crosses any byte the GPU may ever have written.
+    ever_cards_own: Vec<(usize, usize)>,
     /// The heap's named parts ([`regions`]), for the check's report.
     #[cfg(feature = "diagnostics")]
     regions: Vec<Region>,
@@ -245,11 +265,14 @@ static FEED: Mutex<Feed> = Mutex::new(Feed {
     heap: None,
     queued: Vec::new(),
     staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
+    mirror: None,
+    dirty: Vec::new(),
     cards_own: Vec::new(),
     last_sent: Vec::new(),
     scratch: Vec::new(),
     reserving: Vec::new(),
     next_reservation: 0,
+    ever_cards_own: Vec::new(),
     #[cfg(feature = "diagnostics")]
     regions: Vec::new(),
     #[cfg(feature = "diagnostics")]
@@ -342,10 +365,10 @@ impl Feed {
         self.queue_from(start, from, to, None, made)
     }
 
-    /// [`Feed::queue`], with the bytes taken from `src` (`to - from` bytes
-    /// of ours, a snapshot of title memory there) in place of title memory
-    /// when it is given.
-    fn queue_from(
+    /// Directly stages `[from, to)` into upload memory and queues its copy,
+    /// bypassing the mirror coalescer (used for the initial full fill and when
+    /// `LARP_HEAP_COALESCE=0`).
+    fn queue_direct(
         &mut self,
         start: usize,
         from: usize,
@@ -377,6 +400,81 @@ impl Feed {
         self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len });
         QUEUED.store(true, Ordering::Release);
         Ok(())
+    }
+
+    /// Title bytes `[from, to)` of the heap written straight into the card's
+    /// memory where the shaders read them, when the heap is mapped
+    /// ([`crate::host::Host::fed_buffer_in_gpu_upload_heap`]): the stores are
+    /// made visible before the next `ExecuteCommandLists` reads them
+    /// ("the synchronization definition of ExecuteCommandLists is equivalent
+    /// to an aliasing barrier"), so no copy is queued and nothing waits on the
+    /// copy queue. `None`: the heap is not mapped, and the bytes are staged
+    /// and copied up as before.
+    fn write_mapped(&mut self, from: usize, to: usize) -> Option<()> {
+        let heap = self.heap.as_ref()?;
+        if heap.mapped == 0 {
+            return None;
+        }
+        let offset = from.checked_sub(heap.start)?;
+        if to > heap.end {
+            return None;
+        }
+        let dst = heap.mapped.checked_add(offset)? as *mut u8;
+        // `dst` is `to - from` bytes of the heap's mapping (title address
+        // `start` is its first byte), written by this thread under the feed's
+        // lock, as every announcement of the heap is.
+        // With the check: snapshot into the model first, then write-combine
+        // into the mapped heap (never read back from write-combined memory).
+        #[cfg(feature = "diagnostics")]
+        if let Some(model) = &mut self.model {
+            let beside = &mut model[offset..offset + (to - from)];
+            take(from, beside.as_mut_ptr(), to - from);
+            // SAFETY: `dst` is `to - from` bytes of mapped GPU_UPLOAD memory,
+            // apart from `model`.
+            unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), dst, to - from) };
+            std::sync::atomic::fence(Ordering::SeqCst);
+            return Some(());
+        }
+        take(from, dst, to - from);
+        // The write-combined stores, done before the card may read them.
+        std::sync::atomic::fence(Ordering::SeqCst);
+        Some(())
+    }
+
+    /// [`Feed::queue`], with the bytes taken from `src` (`to - from` bytes
+    /// of ours, a snapshot of title memory there) in place of title memory
+    /// when it is given.
+    fn queue_from(
+        &mut self,
+        start: usize,
+        from: usize,
+        to: usize,
+        src: Option<&[u8]>,
+        made: &mut Option<Made>,
+    ) -> Result<(), Want> {
+        if let Some(mirror) = &mut self.mirror {
+            let a = from - start;
+            let b = to - start;
+            let dst = &mut mirror[a..b];
+            match src {
+                Some(s) => dst.copy_from_slice(s),
+                None => take(from, dst.as_mut_ptr(), b - a),
+            }
+            #[cfg(feature = "diagnostics")]
+            if let Some(model) = &mut self.model {
+                model[a..b].copy_from_slice(dst);
+            }
+            match self.dirty.last_mut() {
+                Some(last) if a <= last.1 && b >= last.0 => {
+                    last.0 = last.0.min(a);
+                    last.1 = last.1.max(b);
+                }
+                _ => self.dirty.push((a, b)),
+            }
+            QUEUED.store(true, Ordering::Release);
+            return Ok(());
+        }
+        self.queue_direct(start, from, to, src, made)
     }
 }
 
@@ -610,7 +708,12 @@ fn no_upload_memory() {
 pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
     let (start, len) = shadow.span();
     let (start, end) = (start as usize, (start + len) as usize);
+    let mapped = shadow.fed_mapped().map_or(0, |d| d as usize);
     let mut made: Option<Made> = None;
+    // A mapped heap is written where the shaders read it: no upload memory, no
+    // copy, and so no mirror either.
+    let mut mirror_buf =
+        (mapped == 0 && crate::perf_flags::opt_heap_coalesce()).then(|| vec![0u8; end - start]);
     loop {
         let mut feed = feed();
         if feed.heap.is_some() {
@@ -622,7 +725,39 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         if check_on() {
             feed.model = Some(vec![0; end - start]);
         }
-        if let Err(want) = feed.queue(start, start, end, &mut made) {
+        let queued = if mapped != 0 {
+            // The mapping of the heap's whole buffer, `end - start` bytes,
+            // written under the feed's lock before the range is announced.
+            take(start, mapped as *mut u8, end - start);
+            // The write-combined stores, done before the card may read them.
+            std::sync::atomic::fence(Ordering::SeqCst);
+            #[cfg(feature = "diagnostics")]
+            if let Some(model) = &mut feed.model {
+                take(start, model.as_mut_ptr(), end - start);
+            }
+            Ok(())
+        } else if let Some(mirror) = mirror_buf.as_mut() {
+            // Cut upload memory first so we only snapshot the initial heap once
+            // (when `made` is ready) and keep `mirror` bit-identical to it.
+            match feed.staging.cut_from((end - start) as u64, &mut made) {
+                Ok(Piece { buffer, offset, data, arena }) => {
+                    take(start, mirror.as_mut_ptr(), end - start);
+                    #[cfg(feature = "diagnostics")]
+                    if let Some(model) = &mut feed.model {
+                        model.copy_from_slice(mirror);
+                    }
+                    // SAFETY: `data` is mapped upload memory of `end - start` bytes.
+                    unsafe { std::ptr::copy_nonoverlapping(mirror.as_ptr(), data, end - start) };
+                    feed.queued.push(Queued { buffer, offset, arena, at: 0, len: (end - start) as u64 });
+                    QUEUED.store(true, Ordering::Release);
+                    Ok(())
+                }
+                Err(want) => Err(want),
+            }
+        } else {
+            feed.queue_direct(start, start, end, None, &mut made)
+        };
+        if let Err(want) = queued {
             #[cfg(feature = "diagnostics")]
             {
                 feed.model = None;
@@ -647,17 +782,25 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
                  each list's submission over the ranges its binds read"
             );
         }
-        feed.heap = Some(Heap { start, end, shadow: shadow.clone() });
+        feed.mirror = mirror_buf.take();
+        feed.heap = Some(Heap { start, end, shadow: shadow.clone(), mapped });
         // (Before the range: a caller that finds the range finds the copy.)
         let _ = FED.set(shadow.clone());
         RANGE[0].store(start as u64, Ordering::Release);
         RANGE[1].store(end as u64, Ordering::Release);
         drop(feed);
         drop(made);
-        tracing::info!(
-            "the title's graphics heap {start:#x}+{len:#x}: one buffer in the card's memory, fed from title memory at the \
-             title's announcements through the copy queue; nothing compared, nothing fetched back, no guards"
-        );
+        if mapped != 0 {
+            tracing::info!(
+                "the title's graphics heap {start:#x}+{len:#x}: one buffer in the card's memory, written by the CPU where \
+                 the shaders read it at the title's announcements; no copies, nothing compared, nothing fetched back"
+            );
+        } else {
+            tracing::info!(
+                "the title's graphics heap {start:#x}+{len:#x}: one buffer in the card's memory, fed from title memory at \
+                 the title's announcements through the copy queue; nothing compared, nothing fetched back, no guards"
+            );
+        }
         return true;
     }
 }
@@ -765,6 +908,19 @@ pub fn written(address: usize, len: usize, event: Event) {
             let pieces = outside(from, to, &feed.cards_own);
             let mut kept = 0;
             for (a, b) in pieces {
+                // Mapped: the bytes go where the shaders read them, with no
+                // copy queued and nothing for the copy queue to wait for.
+                if feed.write_mapped(a, b).is_some() {
+                    kept += b - a;
+                    count(2 * event as usize, 1);
+                    count(2 * event as usize + 1, (b - a) as u64);
+                    // With the check: the differing runs this covers are stated.
+                    #[cfg(feature = "diagnostics")]
+                    if let Feed { follow, model: Some(model), .. } = &mut *feed {
+                        follow.stated(a, b, event, model, start);
+                    }
+                    continue;
+                }
                 if b - a >= BIG && dedup_on() {
                     big_out = Some((start, a, b));
                     break;
@@ -877,6 +1033,19 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
         for &(a, b) in &joined {
             feed.forget_sent(a, b);
         }
+    }
+    if !joined.is_empty() {
+        let mut ever = std::mem::take(&mut feed.ever_cards_own);
+        ever.extend_from_slice(&joined);
+        ever.sort_unstable();
+        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ever.len());
+        for (a, b) in ever {
+            match merged.last_mut() {
+                Some(last) if a <= last.1 => last.1 = last.1.max(b),
+                _ => merged.push((a, b)),
+            }
+        }
+        feed.ever_cards_own = merged;
     }
     feed.cards_own = joined;
 }
@@ -2060,18 +2229,122 @@ pub(crate) fn queued() -> bool {
     QUEUED.load(Ordering::Acquire)
 }
 
-/// Drains queued fed-heap copies for submission `number` so `Host::submit`
-/// can batch them with disjoint `small_send` copies in one `copy_send` call.
-pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
-    let (queued, buffer) = {
-        let mut feed = feed();
-        QUEUED.store(false, Ordering::Release);
-        let queued = std::mem::take(&mut feed.queued);
-        for q in &queued {
-            feed.staging.taken(q.arena, number);
+/// Whether `[a, b)` intersects any range in sorted disjoint `ranges`.
+fn intersects_sorted(a: usize, b: usize, ranges: &[(usize, usize)]) -> bool {
+    if a >= b || ranges.is_empty() {
+        return false;
+    }
+    let i = ranges.partition_point(|&(_, end)| end <= a);
+    ranges.get(i).is_some_and(|&(start, _)| start < b)
+}
+
+/// Sorts dirty offsets `(from, to)` (relative to `heap_start`), resolves all
+/// overlaps/adjacencies, and bridges gaps up to [`COALESCE_GAP`] bytes when
+/// `ever_cards_own` is populated and the gap never touches any GPU-owned range.
+fn coalesce_dirty(
+    heap_start: usize,
+    mut dirty: Vec<(usize, usize)>,
+    ever_cards_own: &[(usize, usize)],
+) -> Vec<(usize, usize)> {
+    if dirty.is_empty() {
+        return dirty;
+    }
+    dirty.sort_unstable_by_key(|&(a, _)| a);
+    let can_bridge = !ever_cards_own.is_empty();
+    let mut out: Vec<(usize, usize)> = Vec::with_capacity(dirty.len().min(512));
+    for (a, b) in dirty {
+        if a >= b {
+            continue;
         }
-        let heap = feed.heap.as_ref()?;
-        (queued, heap.shadow.buffer.clone())
+        match out.last_mut() {
+            Some(last) if a <= last.1 => {
+                last.1 = last.1.max(b);
+            }
+            Some(last)
+                if can_bridge
+                    && a - last.1 <= COALESCE_GAP
+                    && b - last.0 <= COALESCE_SPAN_MAX
+                    && !intersects_sorted(heap_start + last.1, heap_start + a, ever_cards_own) =>
+            {
+                last.1 = b;
+            }
+            _ => out.push((a, b)),
+        }
+    }
+    out
+}
+
+/// Drains queued and mirror-coalesced fed-heap copies for submission `number`
+/// so `Host::submit` can batch them with disjoint `small_send` copies in one
+/// `copy_send` call.
+pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
+    let mut made: Option<Made> = None;
+    let (queued, buffer) = loop {
+        let mut want_next: Option<Want> = None;
+        let done = {
+            let mut feed = feed();
+            let Some(heap) = &feed.heap else {
+                QUEUED.store(false, Ordering::Release);
+                return None;
+            };
+            let heap_start = heap.start;
+            let buffer = heap.shadow.buffer.clone();
+            if !feed.dirty.is_empty() && feed.mirror.is_some() {
+                let raw_dirty = std::mem::take(&mut feed.dirty);
+                let spans = coalesce_dirty(heap_start, raw_dirty, &feed.ever_cards_own);
+                let mut staged = 0usize;
+                for &(a, b) in &spans {
+                    let len = (b - a) as u64;
+                    match feed.staging.cut_from(len, &mut made) {
+                        Ok(Piece { buffer: up, offset, data, arena }) => {
+                            let mirror = feed.mirror.as_ref().expect("checked");
+                            // SAFETY: `data` is mapped upload memory of `b - a` bytes.
+                            unsafe { std::ptr::copy_nonoverlapping(mirror[a..b].as_ptr(), data, b - a) };
+                            feed.queued.push(Queued { buffer: up, offset, arena, at: a as u64, len });
+                            staged += 1;
+                        }
+                        Err(want) => {
+                            want_next = Some(want);
+                            break;
+                        }
+                    }
+                }
+                if staged < spans.len() {
+                    feed.dirty.extend_from_slice(&spans[staged..]);
+                }
+            }
+            if want_next.is_none() {
+                QUEUED.store(false, Ordering::Release);
+                let queued = std::mem::take(&mut feed.queued);
+                for q in &queued {
+                    feed.staging.taken(q.arena, number);
+                }
+                Some((queued, buffer))
+            } else {
+                None
+            }
+        };
+        if let Some(res) = done {
+            drop(made);
+            break res;
+        }
+        drop(made.take());
+        let want = want_next.expect("checked");
+        match want.make() {
+            Some(m) => made = Some(m),
+            None => {
+                no_upload_memory();
+                let mut feed = feed();
+                feed.dirty.clear();
+                QUEUED.store(false, Ordering::Release);
+                let queued = std::mem::take(&mut feed.queued);
+                for q in &queued {
+                    feed.staging.taken(q.arena, number);
+                }
+                let buffer = feed.heap.as_ref()?.shadow.buffer.clone();
+                break (queued, buffer);
+            }
+        }
     };
     if queued.is_empty() {
         return None;
@@ -2087,22 +2360,9 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
 /// pieces taken by `number`. The submission's queue goes behind them where
 /// its lists are sent (`Host::behind_copies`).
 pub(crate) fn send(host: &crate::host::Host, number: u64) {
-    let (queued, buffer) = {
-        let mut feed = feed();
-        QUEUED.store(false, Ordering::Release);
-        let queued = std::mem::take(&mut feed.queued);
-        for q in &queued {
-            feed.staging.taken(q.arena, number);
-        }
-        let Some(heap) = &feed.heap else { return };
-        (queued, heap.shadow.buffer.clone())
-    };
-    if queued.is_empty() {
+    let Some((queued, buffer)) = take_for_send(number) else {
         return;
-    }
-    if crate::cardzones::times() {
-        lie(&queued);
-    }
+    };
     let copies: Vec<CopyUp> = queued
         .iter()
         .map(|q| CopyUp {
@@ -2121,5 +2381,34 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
         if q.arena.is_none() {
             crate::host::retire(q.buffer);
         }
+    }
+}
+
+#[cfg(test)]
+mod coalesce_tests {
+    use super::*;
+
+    #[test]
+    fn merges_overlaps_touching_and_safe_gaps_only() {
+        let base = 0x1000_0000usize;
+        let gpu_own = vec![(base + 0x2000, base + 0x2100)];
+        let dirty = vec![
+            (0x0100, 0x0140),
+            (0x0120, 0x0180), // overlap
+            (0x0180, 0x0200), // touching
+            (0x0240, 0x0300), // 64B gap -> bridged
+            (0x1f00, 0x2000), // before gpu_own
+            (0x2100, 0x2200), // right after gpu_own -> NOT bridged across gpu_own!
+            (0x6000, 0x6100), // > 4096B gap -> NOT bridged
+        ];
+        let out = coalesce_dirty(base, dirty, &gpu_own);
+        assert_eq!(out, vec![(0x0100, 0x0300), (0x1f00, 0x2000), (0x2100, 0x2200), (0x6000, 0x6100)]);
+    }
+
+    #[test]
+    fn does_not_bridge_gaps_before_cards_own_is_known() {
+        let dirty = vec![(0x0100, 0x0140), (0x0160, 0x0180), (0x0120, 0x0150)];
+        let out = coalesce_dirty(0x1000, dirty, &[]);
+        assert_eq!(out, vec![(0x0100, 0x0150), (0x0160, 0x0180)]);
     }
 }

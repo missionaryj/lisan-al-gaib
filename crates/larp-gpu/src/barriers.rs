@@ -782,6 +782,51 @@ impl Read {
         stats::add(stats::ANY_ACCESS, u64::from(self.any_access));
     }
 
+    /// Coalesces duplicate and redundant global barriers in `kept` within the
+    /// same `Barrier()` call: `FULL` subsumes all others, identical entries are
+    /// deduplicated, and entries with matching `(sync[0], sync[1])` merge their
+    /// access masks when neither side uses `NO_ACCESS`.
+    fn coalesce(&mut self) {
+        if self.kept.len() <= 1 {
+            return;
+        }
+        if self.kept.contains(&FULL) {
+            self.kept.clear();
+            self.kept.push(FULL);
+            return;
+        }
+        let mut out: Vec<Global> = Vec::with_capacity(self.kept.len());
+        let merge_access = |a: u32, b: u32| -> Option<u32> {
+            if a == b {
+                return Some(a);
+            }
+            if a == ACCESS_NO_ACCESS || b == ACCESS_NO_ACCESS {
+                return None;
+            }
+            if a == ACCESS_COMMON || b == ACCESS_COMMON {
+                return Some(ACCESS_COMMON);
+            }
+            Some(a | b)
+        };
+        for g in self.kept.drain(..) {
+            let mut merged = false;
+            for existing in &mut out {
+                if existing.sync == g.sync
+                    && let (Some(a0), Some(a1)) =
+                        (merge_access(existing.access[0], g.access[0]), merge_access(existing.access[1], g.access[1]))
+                {
+                    existing.access = [a0, a1];
+                    merged = true;
+                    break;
+                }
+            }
+            if !merged {
+                out.push(g);
+            }
+        }
+        self.kept = out;
+    }
+
     /// One texture entry of a group, as a barrier on the texture's host
     /// texture (made now if it is not: the module's notes), with what it
     /// says to the list and to the texture's twin.
@@ -1069,6 +1114,10 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
     READ.with_borrow_mut(|read| {
         self::read(count, groups, read);
         read.widen();
+        // Before `host_access`: merging two barriers that each pass `global_takes()`
+        // can give an access pair no texture layout supports, and the merged one
+        // must be sanitized too (Copilot, #787).
+        read.coalesce();
         read.host_access();
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
