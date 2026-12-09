@@ -503,6 +503,13 @@ pub fn learned_takes(container: &[u8]) -> bool {
         })
 }
 
+/// Whether the container's program widens on this AMD host (`LARP_AMD_WIDEN`,
+/// `lower::amd_widen_here`): for the translation cache, which keys this per program so that a
+/// change of the list costs only the translations and pipelines of the programs it changes.
+pub fn amd_widen_takes(container: &[u8]) -> bool {
+    lower::host_is_amd() && Container::parse(container).is_ok_and(|c| lower::amd_widens(by_hash::hash(&c)))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum NoLiveQuads {
     /// Not set, or not readable: every program on an AMD host, none on another.

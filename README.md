@@ -44,11 +44,13 @@ render-resolution or upscaler change, and other crash fixes).
 | Buffer heaps: ray tracing's short-lived buffers in card heaps of their own (`LARP_CARD_SPLIT`), 16 MB zeroed heaps (`LARP_ZEROED_HEAP_MB`), an idle spare heap released after 5 s (`LARP_HEAP_SPARE_SECS`); free space by heap kind in the memory line; the video memory tracer counts FidelityFX contexts destroyed | Free space in the card's buffer heaps about 300 → 150–250 MB, most of what is left taken at busy moments; same frame rate (39.5 against 39.5 fps, two benches each). The FidelityFX contexts held 180 MB, not twice that after an upscaler change: the tracer counted their making and not their release | Here |
 | Kept mip levels capped at 256 MB by default (`LARP_KEPT_MIPS_MB`, `off` for upstream's fill to the layer's memory target) | In a 50-minute session 8.0 GB on the card on average against 8.8 uncapped; frames over 100 ms 0.9 a minute against 3.6 and 1% low 21.1 against 13.9 fps; the median frame 0.9 ms longer | Here |
 | Streamed textures' mip-level changes get their host textures made ahead on a thread of their own (`LARP_TEX_AHEAD`); the frame-time log also writes each frame's layer costs and its time in each stage of the submit path; a log line for a slow texture stage | Hitches when zooming, turning and shooting: frames over 40 ms 97 → 4, over 100 ms 7 → 0, no slow texture stage in play (a short drive; the submissions made up to 3,940 textures, 18 to 480 ms, before) | Here |
+| Shader translation on AMD: the heaviest compute shader, `39f0e9aeb156a61c`, has its per-lane branches before a descriptor read once for the wave taken by the whole wave, as on NVIDIA, instead of a non-uniform descriptor (`LARP_AMD_WIDEN`, a list by program; larp-amd turns this off on AMD after an RX 9070 XT crash in another shader). The shader cache keys it per program, so a change translates only those again | That shader 1.2 → 0.74 ms a frame (two benches each, the card's time by program); Radeon GPU Analyzer: per-lane branches 6,281 → 28, scratch memory reads and writes halved. The frame rate moves within run-to-run noise | Here |
 
 Planned, in rough order. Nothing below is done yet:
 
 - A profile-guided (PGO) Zen 4 build.
 - Fewer GPU idle gaps between the layer's submissions, and frame generation's work moved onto the second, idle queue.
+- Cheaper translated shaders on AMD: several heavy compute shaders still need the most registers the card has and spill to memory (`87df99711607dd60` among them, 0.7 ms a frame), where the console's need far fewer.
 
 ---
 

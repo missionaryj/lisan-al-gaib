@@ -2288,6 +2288,98 @@ pub(super) fn heap_nonuniform_here() -> bool {
     hash != 0 && heap_nonuniform_programs().contains(&hash)
 }
 
+/// Compute programs widened on an AMD host unless `LARP_AMD_WIDEN` says otherwise
+/// ([`amd_widen_here`]).
+///
+/// 39f0e9aeb156a61c: 1.2 ms a frame on an RX 7700 XT, 0.74 ms widened (two runs each, the
+/// card's times by program, 2026-12-08). Radeon GPU Analyzer (gfx1101): 6,281 per-lane skips
+/// against 28, scratch reads and writes 8,882 against 4,272.
+const AMD_WIDEN_DEFAULT: &[u64] = &[0x39f0_e9ae_b156_a61c];
+
+/// Whether a compute program on an AMD host widens the per-lane branches before a scalar
+/// descriptor's joins as other hosts do ([`Lower::split_join`]) instead of making its handle
+/// non-uniform. `LARP_AMD_WIDEN`: unset, empty or `default` the programs of
+/// [`AMD_WIDEN_DEFAULT`]; `off`/`0`/`none` none; `all`/`on`/`1` every program; or hashes of 16
+/// hex digits (`0x` allowed) separated by commas, which replace the list (`default` among them
+/// adds the default list). A value with none of these keeps the default.
+///
+/// Why: a non-uniform handle makes AMD's compiler read it in a waterfall loop and take every
+/// value loaded through it, and everything computed from those, as each lane's own. Not every
+/// program: the widened form crashed amdxc64 on an RX 9070 XT (c1eee35dbc50a9ef, larp-amd
+/// #348), and it makes c1eee35dbc50a9ef (176 to 239 VGPRs) and a53a7977fe762268 (144 to 256)
+/// larger on gfx1101.
+///
+/// The translation cache keys this per program ([`super::amd_widen_takes`]): a change of the
+/// list translates again only the programs it adds or drops.
+pub(super) fn amd_widen_here() -> bool {
+    amd_widens(super::by_hash::current_hash())
+}
+
+/// Whether `hash` is a program [`amd_widen_here`] takes (on any host: the caller checks for AMD).
+pub(super) fn amd_widens(hash: u64) -> bool {
+    static LIST: std::sync::OnceLock<Option<Vec<u64>>> = std::sync::OnceLock::new();
+    let list = LIST.get_or_init(|| parse_amd_widen(&std::env::var("LARP_AMD_WIDEN").unwrap_or_default()));
+    match list {
+        None => true,
+        Some(l) => hash != 0 && l.contains(&hash),
+    }
+}
+
+/// [`amd_widens`]'s programs for the value `value`: `None` every program.
+fn parse_amd_widen(value: &str) -> Option<Vec<u64>> {
+    let value = value.trim().to_ascii_lowercase();
+    match value.as_str() {
+        "" | "default" => Some(AMD_WIDEN_DEFAULT.to_vec()),
+        "off" | "0" | "none" | "false" | "no" => Some(Vec::new()),
+        "all" | "on" | "1" | "true" | "yes" => None,
+        list => {
+            let mut programs = Vec::new();
+            let mut understood = false;
+            for token in list.split(',').map(str::trim) {
+                if token == "default" {
+                    programs.extend_from_slice(AMD_WIDEN_DEFAULT);
+                    understood = true;
+                    continue;
+                }
+                let digits = token.strip_prefix("0x").unwrap_or(token);
+                if digits.len() == 16
+                    && let Ok(h) = u64::from_str_radix(digits, 16)
+                {
+                    programs.push(h);
+                    understood = true;
+                }
+            }
+            Some(if understood { programs } else { AMD_WIDEN_DEFAULT.to_vec() })
+        }
+    }
+}
+
+#[cfg(test)]
+mod amd_widen_tests {
+    use super::{AMD_WIDEN_DEFAULT as D, parse_amd_widen as parse};
+    const C: u64 = 0xc1ee_e35d_bc50_a9ef;
+
+    #[test]
+    fn default_off_and_all() {
+        for default in ["", " Default ", "compute", "39f0e9ae"] {
+            assert_eq!(parse(default), Some(D.to_vec()), "{default}");
+        }
+        for off in ["off", "0", "NONE", "false", "no"] {
+            assert_eq!(parse(off), Some(Vec::new()), "{off}");
+        }
+        for all in ["all", "on", "1", "TRUE", "yes"] {
+            assert_eq!(parse(all), None, "{all}");
+        }
+    }
+
+    #[test]
+    fn lists() {
+        assert_eq!(parse("c1eee35dbc50a9ef"), Some(vec![C]));
+        assert_eq!(parse("0xC1EEE35DBC50A9EF"), Some(vec![C]));
+        assert_eq!(parse("default, c1eee35dbc50a9ef"), Some([D, &[C]].concat()));
+    }
+}
+
 /// Whether the program is being lowered with console lanes in pairs ([`with_lane_pairs`]),
 /// where a wave operation in a lane branch is not expected.
 pub(super) fn in_lane_pairs() -> bool {
@@ -9588,23 +9680,24 @@ impl<'a> Lower<'a> {
     /// form. Elsewhere (another stage; a wave64 program on a host of 32-lane waves, whose
     /// retries are the forms of [`super::emit_forms`] for such programs; lane pairs or each
     /// host wave on its own; a program with an indirect exit, whose per-lane regions are not
-    /// known; an AMD host, whose shader compiler crashes on the widened form), or where the
+    /// known; an AMD host, whose shader compiler crashes on the widened form of some programs,
+    /// unless the program is listed, [`amd_widen_here`]), or where the
     /// retry failed ([`with_split_joins`]), each lane keeps its own
     /// descriptor and the handle is non-uniform (`NonUniformResourceIndex`).
     fn split_join(&self, src: &Source) -> Result<bool, Why> {
         if self.joined_alike(src) {
             return Ok(false);
         }
-        // Not on an AMD host: AMD's D3D12 shader compiler (amdxc64.dll) crashes on what the
-        // widening makes of such a program (an access violation while the pipeline is made,
-        // RX 9070 XT, compute program c1eee35dbc50a9ef; larp-amd #348), where the same program
-        // with the handle non-uniform compiles. The handle is each lane's own there, as on
-        // the other hosts' paths that do not widen.
+        // On an AMD host only the programs listed ([`amd_widen_here`]): AMD's D3D12 shader
+        // compiler (amdxc64.dll) crashes on what the widening makes of some programs (an access
+        // violation while the pipeline is made, RX 9070 XT, compute program c1eee35dbc50a9ef;
+        // larp-amd #348), where the same program with the handle non-uniform compiles. The
+        // handle is each lane's own there, as on the other hosts' paths that do not widen.
         let widenable = matches!(self.x.native.io, StageIo::Cs(_))
             && !(self.x.native.wave64 && host_uses_wave32())
             && !LANE_PAIRS.get()
             && !LOCAL_WAVES.get()
-            && !host_is_amd()
+            && (!host_is_amd() || amd_widen_here())
             && self.whole_blocks.is_some();
         if !widenable || SPLIT_JOINS.get() {
             return Ok(true);

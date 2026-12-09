@@ -448,7 +448,11 @@ fn cached(
     // And whether a device removal on this PC put the program on the learned list: keyed per
     // program, so a program learned later costs its own translation, not every one's.
     let learned = larp_shader::emit::learned_takes(container);
-    let input = [&build[..], &[u8::from(wave32)], &[u8::from(diagnostics)], &rules[..], &[u8::from(learned)], container].concat();
+    // And whether `LARP_AMD_WIDEN` takes it, in the same byte: 0 or 1 as before for every
+    // program it does not take, so their keys stay as they were.
+    let widen = larp_shader::emit::amd_widen_takes(container);
+    let per_program = u8::from(learned) | (u8::from(widen) << 1);
+    let input = [&build[..], &[u8::from(wave32)], &[u8::from(diagnostics)], &rules[..], &[per_program], container].concat();
     debug_assert_eq!(input.len(), KEYED + container.len());
     let converter = Translate {
         id,
