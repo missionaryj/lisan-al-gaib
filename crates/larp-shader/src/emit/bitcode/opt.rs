@@ -628,7 +628,9 @@ impl Module {
             | Op::Extract(..)
             | Op::Gep(..) => Effect::Pure,
             Op::Load(p) => {
-                // A constant table reads the same whatever is stored.
+                // A constant table reads the same whatever is stored. (Not a thread's own
+                // variable, `Module::private_global`: a load after its store reads what was
+                // stored, not what an earlier load read.)
                 let base = match *p {
                     V::Inst(g) => match &self.insts[g as usize].op {
                         Op::Gep(_, base, _) => *base,
@@ -637,7 +639,9 @@ impl Module {
                     _ => *p,
                 };
                 match base {
-                    V::Global(g) if self.globals[g as usize].init.is_some() => Effect::Pure,
+                    V::Global(g) if self.globals[g as usize].init.is_some() && !self.globals[g as usize].mutable => {
+                        Effect::Pure
+                    }
                     _ => Effect::Reads,
                 }
             }
