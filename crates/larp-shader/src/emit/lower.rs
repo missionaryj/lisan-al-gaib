@@ -2186,8 +2186,9 @@ pub(super) fn legacy_mul_mode() -> LegacyMul {
     })
 }
 
-/// [`legacy_mul_mode`] when `LARP_FAST_LEGACY_MUL` is not set.
-const LEGACY_MUL_DEFAULT: LegacyMul = LegacyMul::Exact;
+/// [`legacy_mul_mode`] when `LARP_FAST_LEGACY_MUL` is not set: guarded, checked in game for
+/// specks on an RX 7700 XT (9 December 2026); `0` gives the exact form back.
+const LEGACY_MUL_DEFAULT: LegacyMul = LegacyMul::Guarded;
 
 /// Whether BVH builder (`is_spilled`) atomic instructions emit a UAV device
 /// memory fence (`dx.op.barrier(2)`): on by default on AMD GPUs (port of
