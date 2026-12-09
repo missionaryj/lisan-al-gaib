@@ -115,11 +115,18 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
                         let mut list = Vec::new();
                         for n in &programs {
                             *t.native_stages.entry(n.stage).or_default() += 1;
-                            list.push(format!("{:?} {} B", n.stage, n.code.len()));
+                            list.push(format!(
+                                "{:?} {} B, {} VGPRs, wave{}",
+                                n.stage,
+                                n.code.len(),
+                                n.vgprs,
+                                if n.wave64 { 64 } else { 32 }
+                            ));
                             match gfx10::decode(&n.code) {
                                 Ok(insts) => {
                                     t.decoded += 1;
                                     t.instructions += insts.len();
+                                    list.push(format!("{} instructions", insts.len()));
                                     for i in insts.iter().filter(|i| i.name().is_none()) {
                                         let key = format!("{:?} {:#x}", i.encoding, i.opcode);
                                         *t.unnamed.entry(key).or_default() += 1;
