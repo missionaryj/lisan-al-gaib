@@ -70,8 +70,12 @@ const MOST: u64 = 32 << 20;
 /// one left in a heap keeps the whole heap: the smaller the heaps, the less a
 /// few such pieces hold.
 fn heap_size(kind: Kind) -> u64 {
-    if kind != Kind::Zeroed {
-        return HEAP;
+    match kind {
+        Kind::Zeroed => {}
+        // Their chunks are 64 KiB and 1 MiB, and the ray tracing these
+        // hold is a few hundred MB: small heaps leave less at each tail.
+        Kind::TilesPositions | Kind::TilesStructures => return TILE_HEAP,
+        _ => return HEAP,
     }
     static SIZE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *SIZE.get_or_init(|| {
@@ -92,6 +96,9 @@ fn spare_secs() -> u64 {
         std::env::var("LARP_HEAP_SPARE_SECS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(5)
     })
 }
+/// The heaps of [`Kind::TilesPositions`] and [`Kind::TilesStructures`].
+const TILE_HEAP: u64 = 16 << 20;
+
 /// What a buffer is placed on (`D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`).
 const STEP: u64 = 64 << 10;
 
@@ -120,14 +127,30 @@ pub(crate) enum Kind {
     /// heap made for a burst of them kept the long-lived pieces placed in
     /// it meanwhile. `LARP_CARD_SPLIT=0` places them with the others.
     Brief = 5,
+    /// The card's memory, as [`Kind::Card`], for the chunks mapped to the
+    /// reserved buffers of streamed geometry (`crate::sparse`, 4 MiB by
+    /// default), of ray tracing's positions' pool (1 MiB) and of the
+    /// title's structure memory (64 KiB, one tile), each size in heaps of
+    /// its own (`LARP_TILE_SPLIT=0`: in [`Kind::Card`]'s, as before). Among
+    /// the buffers of every size in the card heaps, one structure tile left
+    /// in a heap kept it and the holes around it: an RX 7700 XT held
+    /// 450-750 MB free there all through a drive. Pieces of one size leave
+    /// no hole a later one does not fit, and a heap of them empties as the
+    /// world they mapped goes.
+    TilesGeometry = 6,
+    TilesPositions = 7,
+    TilesStructures = 8,
 }
 
-const KINDS: usize = 6;
+const KINDS: usize = 9;
 
 impl Kind {
     /// Where its heaps lie, for `crate::hostmem`.
     fn place(self) -> crate::hostmem::Place {
-        if matches!(self, Kind::Card | Kind::Zeroed | Kind::Brief) {
+        if matches!(
+            self,
+            Kind::Card | Kind::Zeroed | Kind::Brief | Kind::TilesGeometry | Kind::TilesPositions | Kind::TilesStructures
+        ) {
             crate::hostmem::Place::Card
         } else {
             crate::hostmem::Place::Pc
@@ -135,15 +158,21 @@ impl Kind {
     }
 
     /// The kind whose heaps it is cut from: [`Kind::Brief`] is
-    /// [`Kind::Card`] with `LARP_CARD_SPLIT=0`.
+    /// [`Kind::Card`] with `LARP_CARD_SPLIT=0`, the tile kinds with
+    /// `LARP_TILE_SPLIT=0`.
     fn heaps(self) -> Kind {
         static SPLIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if self == Kind::Brief
-            && !*SPLIT.get_or_init(|| !std::env::var("LARP_CARD_SPLIT").is_ok_and(|v| v.trim() == "0"))
-        {
-            return Kind::Card;
+        static TILES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let on = |lock: &std::sync::OnceLock<bool>, name: &str| {
+            *lock.get_or_init(|| !std::env::var(name).is_ok_and(|v| v.trim() == "0"))
+        };
+        match self {
+            Kind::Brief if !on(&SPLIT, "LARP_CARD_SPLIT") => Kind::Card,
+            Kind::TilesGeometry | Kind::TilesPositions | Kind::TilesStructures if !on(&TILES, "LARP_TILE_SPLIT") => {
+                Kind::Card
+            }
+            _ => self,
         }
-        self
     }
 }
 
@@ -258,7 +287,9 @@ fn take_mapped(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Hea
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: size,
         Properties: match kind {
-            Kind::Card | Kind::Brief => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            Kind::Card | Kind::Brief | Kind::TilesGeometry | Kind::TilesPositions | Kind::TilesStructures => {
+                D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }
+            }
             Kind::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
             Kind::ReadBack => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
             Kind::Shared => D3D12_HEAP_PROPERTIES {
@@ -442,7 +473,17 @@ pub(crate) fn second() {
 /// since the last line, the empty heaps, the largest free piece and the
 /// count of free pieces. Starts the next span of the least free.
 pub(crate) fn line() -> String {
-    const NAMES: [&str; KINDS] = ["card", "upload", "read-back", "shared", "zeroed", "card, brief"];
+    const NAMES: [&str; KINDS] = [
+        "card",
+        "upload",
+        "read-back",
+        "shared",
+        "zeroed",
+        "card, brief",
+        "tiles, geometry",
+        "tiles, ray tracing positions",
+        "tiles, ray tracing structures",
+    ];
     let mb = |b: u64| b >> 20;
     let mut pools = pools();
     let mut parts = Vec::new();
@@ -469,7 +510,17 @@ pub(crate) fn line() -> String {
     parts.join("; ")
 }
 
-const KIND_OF: [Kind; KINDS] = [Kind::Card, Kind::Upload, Kind::ReadBack, Kind::Shared, Kind::Zeroed, Kind::Brief];
+const KIND_OF: [Kind; KINDS] = [
+    Kind::Card,
+    Kind::Upload,
+    Kind::ReadBack,
+    Kind::Shared,
+    Kind::Zeroed,
+    Kind::Brief,
+    Kind::TilesGeometry,
+    Kind::TilesPositions,
+    Kind::TilesStructures,
+];
 
 /// The piece a placed buffer lies in, given back when the host destroys the
 /// buffer: private data of the buffer, a minimal COM object (its first
@@ -723,6 +774,7 @@ pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Poo
     if len == 0 || !len.is_multiple_of(STEP) || len > MOST {
         return None;
     }
+    let kind = kind.heaps();
     let (heap, number, at) = take(device, kind, len)?;
     crate::hostmem::piece(pool, kind.place(), len);
     Some(Tiles { heap, number, at, len, kind, pool })
