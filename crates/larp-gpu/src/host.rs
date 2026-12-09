@@ -2226,6 +2226,56 @@ fn enhanced_barriers(device: &ID3D12Device) -> windows::core::Result<()> {
 /// Places of a list's `held_lately`.
 const HELD_LATELY: usize = 8;
 
+/// A host list's deferred work, locked once for many refreshes and holds of
+/// host copies ([`HostList::refreshes`]): what [`HostList::defer_refresh`],
+/// [`HostList::hold_copy`] and [`HostList::note_open_use`] do for one copy
+/// each under a lock of its own. The heap pass asks some 6,400 copies a
+/// frame (`crate::shadow::Shadow::refresh_many`).
+pub(crate) struct Refreshes<'a> {
+    list: &'a HostList,
+    deferred: std::sync::MutexGuard<'a, Deferred>,
+}
+
+impl Refreshes<'_> {
+    /// [`HostList::defer_refresh`].
+    pub(crate) fn refresh(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize, ask: Ask) {
+        let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
+        if self.deferred.refreshed.insert(key) {
+            self.deferred.copies.push(Step::Refresh(shadow.clone(), address, len, ask));
+        }
+    }
+
+    /// [`HostList::hold_copy`]: whether this was the list's first hold of
+    /// `shadow`.
+    pub(crate) fn hold(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> bool {
+        let copy = std::sync::Arc::as_ptr(shadow) as usize;
+        // (A copy is its own line of memory at least: the bits above 6.)
+        let lately = &self.list.held_lately[(copy >> 6) % HELD_LATELY];
+        if lately.load(Ordering::Relaxed) == copy {
+            return false;
+        }
+        let first = match self.deferred.copies_held.entry(copy) {
+            std::collections::hash_map::Entry::Vacant(v) => {
+                v.insert(shadow.clone());
+                true
+            }
+            std::collections::hash_map::Entry::Occupied(_) => false,
+        };
+        lately.store(copy, Ordering::Relaxed);
+        first
+    }
+
+    /// [`HostList::note_open_use`] without its diagnostics: whether the use
+    /// is the list's first of `object` not yet taken.
+    pub(crate) fn open_use(&mut self, object: &std::sync::Arc<crate::bufobj::Object>) -> bool {
+        if self.deferred.open_uses.iter().any(|o| std::sync::Arc::ptr_eq(o, object)) {
+            return false;
+        }
+        self.deferred.open_uses.push(object.clone());
+        true
+    }
+}
+
 /// A host command list, recorded from allocators of the threads that open
 /// it (`crate::allocators`).
 pub(crate) struct HostList {
@@ -11314,13 +11364,13 @@ impl HostList {
         len: usize,
         ask: Ask,
     ) {
-        let mut deferred = self.deferred();
-        let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
-        if deferred.refreshed.insert(key) {
-            deferred
-                .copies
-                .push(Step::Refresh(shadow.clone(), address, len, ask));
-        }
+        self.refreshes().refresh(shadow, address, len, ask);
+    }
+
+    /// The list's deferred work locked once for many refreshes and holds
+    /// ([`Refreshes`]).
+    pub(crate) fn refreshes(&self) -> Refreshes<'_> {
+        Refreshes { list: self, deferred: self.deferred() }
     }
 
     /// Brings exactly `[address, address + len)` of a buffer's host copy up
@@ -11722,12 +11772,9 @@ impl HostList {
     /// write lock on it is open: noted once per object, and counted.
     /// Whether this was the list's first such use of it.
     pub(crate) fn note_open_use(&self, object: &std::sync::Arc<crate::bufobj::Object>) -> bool {
-        let mut d = self.deferred();
-        if d.open_uses.iter().any(|o| std::sync::Arc::ptr_eq(o, object)) {
+        if !self.refreshes().open_use(object) {
             return false;
         }
-        d.open_uses.push(object.clone());
-        drop(d);
         #[cfg(feature = "diagnostics")]
         crate::bufobj::used_open(object);
         true
@@ -11772,22 +11819,8 @@ impl HostList {
     /// and the heap pass ask at their every use).
     pub(crate) fn hold_copy(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> bool {
         let copy = std::sync::Arc::as_ptr(shadow) as usize;
-        // (A copy is its own line of memory at least: the bits above 6.)
-        let lately = &self.held_lately[(copy >> 6) % HELD_LATELY];
-        let first = if lately.load(Ordering::Relaxed) == copy {
-            false
-        } else {
-            let mut deferred = self.deferred();
-            let first = match deferred.copies_held.entry(copy) {
-                std::collections::hash_map::Entry::Vacant(v) => {
-                    v.insert(shadow.clone());
-                    true
-                }
-                std::collections::hash_map::Entry::Occupied(_) => false,
-            };
-            lately.store(copy, Ordering::Relaxed);
-            first
-        };
+        let first = self.held_lately[(copy >> 6) % HELD_LATELY].load(Ordering::Relaxed) != copy
+            && self.refreshes().hold(shadow);
         #[cfg(feature = "diagnostics")]
         {
             use crate::descriptor::host::drawstat;

@@ -1779,6 +1779,7 @@ impl Shadow {
     }
 
     /// The copy's own number (see the field).
+    #[cfg(feature = "diagnostics")]
     pub(crate) fn id(&self) -> u64 {
         self.id
     }
@@ -1835,6 +1836,37 @@ impl Shadow {
         }
         let len = len.min(self.start + self.len - address);
         list.defer_refresh(self, address as usize, len as usize, ask);
+    }
+
+    /// [`Shadow::refresh`] of each copy of `spans` over its `[from, to)`,
+    /// `ask` given the bytes asked, with the list's deferred work locked once
+    /// for all of them (`HostList::refreshes`): the heap pass of
+    /// `crate::draw`, some 6,400 copies a frame. A diagnostics build asks
+    /// one by one, for what [`Shadow::owned_use`] notes there.
+    pub(crate) fn refresh_many(list: &HostList, spans: &[(Arc<Self>, u64, u64)], ask: impl Fn(u64) -> crate::askwhy::Ask) {
+        #[cfg(feature = "diagnostics")]
+        for (shadow, from, to) in spans {
+            shadow.refresh(list, *from, to - from, ask(to - from));
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        {
+            let mut refreshes = list.refreshes();
+            for (shadow, from, to) in spans {
+                // As `owned_use`: held, and a buffer object's use under an
+                // open write lock noted.
+                if shadow.owned {
+                    refreshes.hold(shadow);
+                    if let Some(object) = &shadow.uploaded
+                        && object.lock_open()
+                    {
+                        refreshes.open_use(object);
+                    }
+                    continue;
+                }
+                let len = (to - from).min(shadow.start + shadow.len - from);
+                refreshes.refresh(shadow, *from as usize, len as usize, ask(to - from));
+            }
+        }
     }
 
     /// Diagnostics (the bind path's repeat check, `crate::draw`): whether

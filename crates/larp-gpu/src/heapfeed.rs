@@ -839,8 +839,17 @@ pub(crate) fn card_buffer() -> Option<(ID3D12Resource, u64, u64)> {
 }
 
 /// `[from, to)` without the ranges in `skip` (sorted and apart), in order.
+#[cfg(feature = "diagnostics")]
 fn outside(from: usize, to: usize, skip: &[(usize, usize)]) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
+    outside_into(from, to, skip, &mut out);
+    out
+}
+
+/// [`outside`] into `out` (cleared first): an announcement's pieces, in a
+/// buffer the thread keeps ([`PIECES`]).
+fn outside_into(from: usize, to: usize, skip: &[(usize, usize)], out: &mut Vec<(usize, usize)>) {
+    out.clear();
     let mut at = from;
     for &(a, b) in skip.iter().filter(|&&(a, b)| a < to && b > from) {
         if a > at {
@@ -851,7 +860,13 @@ fn outside(from: usize, to: usize, skip: &[(usize, usize)]) -> Vec<(usize, usize
     if at < to {
         out.push((at, to));
     }
-    out
+}
+
+std::thread_local! {
+    /// [`written`]'s pieces of a range, kept by the thread: some 5,000
+    /// announcements a frame, each a vector made and let go under the feed's
+    /// lock before.
+    static PIECES: std::cell::Cell<Vec<(usize, usize)>> = const { std::cell::Cell::new(Vec::new()) };
 }
 
 /// These bytes of title memory, `[address, address + len)`, are final now
@@ -904,16 +919,21 @@ pub fn written(address: usize, len: usize, event: Event) {
         // with the heap's start: its bytes are read and compared with the
         // lock let go ([`send_big`]), so this section ends at it.
         let mut big_out: Option<(usize, usize, usize)> = None;
+        // What this section counts, added up with the lock let go: the counts
+        // are one line of memory every announcing thread adds to.
+        let mut counted = [0u64; 2];
+        let mut refusing = 0u64;
         if from < to {
-            let pieces = outside(from, to, &feed.cards_own);
+            let mut pieces = PIECES.take();
+            outside_into(from, to, &feed.cards_own, &mut pieces);
             let mut kept = 0;
-            for (a, b) in pieces {
+            for &(a, b) in &pieces {
                 // Mapped: the bytes go where the shaders read them, with no
                 // copy queued and nothing for the copy queue to wait for.
                 if feed.write_mapped(a, b).is_some() {
                     kept += b - a;
-                    count(2 * event as usize, 1);
-                    count(2 * event as usize + 1, (b - a) as u64);
+                    counted[0] += 1;
+                    counted[1] += (b - a) as u64;
                     // With the check: the differing runs this covers are stated.
                     #[cfg(feature = "diagnostics")]
                     if let Feed { follow, model: Some(model), .. } = &mut *feed {
@@ -938,8 +958,8 @@ pub fn written(address: usize, len: usize, event: Event) {
                 match queued {
                     Ok(sent) => {
                         kept += b - a;
-                        count(2 * event as usize, 1);
-                        count(2 * event as usize + 1, sent as u64);
+                        counted[0] += 1;
+                        counted[1] += sent as u64;
                         if b - a >= BIG && big_on() {
                             big.push(((a - start) as u64, a, b - a));
                         }
@@ -955,18 +975,26 @@ pub fn written(address: usize, len: usize, event: Event) {
                     }
                 }
             }
+            PIECES.set(pieces);
             // The card's own bytes passed over in this section.
             let passed = wanted.as_ref().map(|w| w.1).or(big_out.map(|b| b.1)).unwrap_or(to) - from;
             if kept < passed {
-                if !refused {
-                    count(REFUSED, 1);
-                    refused = true;
-                }
-                count(REFUSED + 1, (passed - kept) as u64);
+                refusing = (passed - kept) as u64;
             }
         }
         drop(feed);
         count(HELD_US, held.elapsed().as_micros() as u64);
+        if counted[0] != 0 {
+            count(2 * event as usize, counted[0]);
+            count(2 * event as usize + 1, counted[1]);
+        }
+        if refusing != 0 {
+            if !refused {
+                count(REFUSED, 1);
+                refused = true;
+            }
+            count(REFUSED + 1, refusing);
+        }
         for (at, address, n) in big.drain(..) {
             big_note(event, at, address, n);
         }
