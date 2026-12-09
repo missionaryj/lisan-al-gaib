@@ -2127,18 +2127,63 @@ pub fn set_host_native16(on: bool) {
     HOST_NATIVE16.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+static HOST_NATIVE16_DEFAULT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tells the translator whether [`native_f16`] is on where `LARP_NATIVE_F16` is unset: the host's
+/// generation is one its forms were checked bit for bit on (an RX 7000 card, RDNA 3).
+pub fn set_host_native16_default(on: bool) {
+    HOST_NATIVE16_DEFAULT.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Whether f32 results narrowed to f16 to nearest even are converted by the host's own
 /// `fptrunc` to `half` ([`Lower::f16_bits_native`], one instruction) in place of the
-/// rounding done in f32 and i32 operations ([`Lower::f16_bits_nearest`], about 19): opt-in,
-/// on only with `LARP_NATIVE_F16=1` and where [`set_host_native16`] said the host runs native
-/// 16-bit operations. Off by default: on an RX 7700 XT it benched within run-to-run noise.
+/// rounding done in f32 and i32 operations ([`Lower::f16_bits_nearest`], about 19), and the
+/// console's f16 arithmetic runs as the host's own: only where [`set_host_native16`] said the
+/// host runs native 16-bit operations. `LARP_NATIVE_F16`: `1` on, `0` off, unset the host's
+/// default ([`set_host_native16_default`]: on an RX 7000 card).
+///
+/// Why on there: the heaviest draw of a frame on an RX 7700 XT (pixel 4a399c417a239bc8, 1.2 to
+/// 4.4 ms a frame by the scene) has 58 f16 operations, each narrowed in about 19 instructions;
+/// natively its code is 38% smaller (12,264 to 7,652 bytes, 44 to 40 VGPRs, Radeon GPU
+/// Analyzer gfx1101). The forms were checked bit for bit on an RX 7700 XT only.
 pub fn native_f16() -> bool {
     #[cfg(test)]
     if let Some(on) = TEST_NATIVE_F16.get() {
         return on;
     }
-    std::env::var("LARP_NATIVE_F16").ok().as_deref().map(str::trim) == Some("1")
-        && HOST_NATIVE16.load(std::sync::atomic::Ordering::Relaxed)
+    native_f16_from(
+        std::env::var("LARP_NATIVE_F16").ok().as_deref(),
+        HOST_NATIVE16.load(std::sync::atomic::Ordering::Relaxed),
+        HOST_NATIVE16_DEFAULT.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
+/// [`native_f16`] of the switch's value `value`, whether the host runs native 16-bit operations
+/// (`supported`) and the host's default.
+fn native_f16_from(value: Option<&str>, supported: bool, default: bool) -> bool {
+    supported
+        && match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+            Some("1" | "on" | "true" | "yes") => true,
+            Some("0" | "off" | "false" | "no") => false,
+            _ => default,
+        }
+}
+
+#[cfg(test)]
+mod native_f16_switch_tests {
+    use super::native_f16_from as on;
+
+    #[test]
+    fn default_and_overrides() {
+        assert!(on(None, true, true));
+        assert!(!on(None, true, false));
+        assert!(!on(None, false, true));
+        assert!(on(Some(" 1 "), true, false));
+        assert!(!on(Some("0"), true, true));
+        assert!(!on(Some("1"), false, true));
+        assert!(on(Some("junk"), true, true));
+        assert!(!on(Some("junk"), true, false));
+    }
 }
 
 static HOST_RDNA2: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

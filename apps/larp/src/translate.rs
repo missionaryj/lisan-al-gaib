@@ -186,6 +186,11 @@ pub fn run(
     if std::env::var("LARP_HOST_AMD").is_ok_and(|v| v.trim() == "1") {
         larp_shader::emit::set_host_amd(true);
     }
+    // `LARP_HOST_NATIVE16=1`: translate for a host whose driver runs native 16-bit shader
+    // operations, so `LARP_NATIVE_F16=1` takes effect as it does on such a card.
+    if std::env::var("LARP_HOST_NATIVE16").is_ok_and(|v| v.trim() == "1") {
+        larp_shader::emit::set_host_native16(true);
+    }
     let dll = validate.then(Validator::default_path).flatten();
     if validate {
         Validator::load(dll.as_deref()).map_err(anyhow::Error::msg)?;
