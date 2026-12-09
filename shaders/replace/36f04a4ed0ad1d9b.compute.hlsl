@@ -1,3 +1,7 @@
+// Host candidate stop: each candidate loop also ends after 4095 candidates, the same way the loop ends when
+// Proceed() is done (the committed state as it stands, no cap flag, so the code after the walk takes the ray
+// as it would a finished one). A host pass is a candidate, not a node visit, so the console's own stop (kept
+// below, unchanged) let one ray run far longer here than on the console: a GPU hang (3592426e3e9142d8).
 // 36f04a4ed0ad1d9b, compute: GatherAlphaVBuffer_WithFar.
 //
 // The layer's translation of the console program with its query sites as host ray queries (the translator's
@@ -612,6 +616,12 @@ void comp_main()
                                     // The title's stop (console 0x6d4-0x6dc): the count past 0xfffe ends the walk with
                                     // the cap flag all ones.
                                     site1_count = site1_count + 1u;
+                                    // Host candidate stop (header): ends the query as a finished one, no cap flag.
+                                    if (site1_count >= 4095u)
+                                    {
+                                        _770.Abort();
+                                        break;
+                                    }
                                     if (site1_count > 65534u)
                                     {
                                         _770.Abort();
@@ -1443,6 +1453,12 @@ void comp_main()
                                         // while the count is below 0xffff; the count is read after site 2 or 3
                                         // (0x2a20).
                                         site23_count = site23_count + 1u;
+                                        // Host candidate stop (header): ends the query as a finished one, no cap flag.
+                                        if (site23_count >= 4095u)
+                                        {
+                                            _1237.Abort();
+                                            break;
+                                        }
                                         if (!(site23_count < 65535u))
                                         {
                                             _1237.Abort();
@@ -1834,6 +1850,12 @@ void comp_main()
                                                     // The title's stop (console 0x2020 counts, 0x21e4 compares): as
                                                     // site 2's, from 0 again (0x2000).
                                                     site23_count = site23_count + 1u;
+                                                    // Host candidate stop (header): ends the query as a finished one, no cap flag.
+                                                    if (site23_count >= 4095u)
+                                                    {
+                                                        _1372.Abort();
+                                                        break;
+                                                    }
                                                     if (!(site23_count < 65535u))
                                                     {
                                                         _1372.Abort();
@@ -2957,6 +2979,12 @@ void comp_main()
                                 // The title's stop (console 0x3c14 counts, 0x3c1c compares): the count reaching
                                 // 0xffffffff ends the walk; nothing after it reads the count.
                                 site4_count = site4_count + 1u;
+                                // Host candidate stop (header): ends the query as a finished one, no cap flag.
+                                if (site4_count >= 4095u)
+                                {
+                                    _3034.Abort();
+                                    break;
+                                }
                                 if (site4_count == 4294967295u)
                                 {
                                     _3034.Abort();

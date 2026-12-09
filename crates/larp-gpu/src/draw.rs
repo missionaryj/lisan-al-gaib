@@ -6547,9 +6547,28 @@ impl State {
             // apply to it. Records executed in parts are clamped: a clamp
             // binds a compute pipeline of its own and copies clamped active
             // records into a place of a scratch buffer.
-            let unclamped = parts.is_none();
+            // The ray-traced indirect lighting is clamped all the same
+            // (`crate::indirect::GUARDED`): one bad record of it runs for
+            // seconds. If its clamp cannot be recorded, as made.
+            let guarded = (kind == DISPATCH && parts.is_none())
+                .then(|| p.stages.first())
+                .flatten()
+                .is_some_and(|stage| crate::indirect::guarded(stage.shader.hash.as_str()))
+                .then(|| {
+                    crate::indirect::bound_guarded(
+                        list,
+                        (&args.buffer, offset),
+                        stride,
+                        max,
+                        counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at))),
+                    )
+                })
+                .flatten();
+            let unclamped = parts.is_none() && guarded.is_none();
             let bounded = if parts.is_some() {
                 crate::indirect::bound_split(list, (&args.buffer, offset))
+            } else if guarded.is_some() {
+                guarded
             } else {
                 Some((args.buffer.clone(), offset))
             };

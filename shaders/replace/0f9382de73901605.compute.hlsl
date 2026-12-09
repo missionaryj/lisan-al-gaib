@@ -1,3 +1,7 @@
+// Host candidate stop: each candidate loop also ends after 4095 candidates, the same way the loop ends when
+// Proceed() is done (the committed state as it stands, no cap flag, so the code after the walk takes the ray
+// as it would a finished one). A host pass is a candidate, not a node visit, so the console's own stop (kept
+// below, unchanged) let one ray run far longer here than on the console: a GPU hang (3592426e3e9142d8).
 // 0f9382de73901605, compute: ScreenProbes_TraceRays_BVH_Shared_ShaderBinning. Its console code is f76abe011ea678b3's (the
 // listings differ only in the container's words at 0x00-0x14), and this file is that program's replacement.
 // The screen probes' rays through the scene's ray-tracing structure: one walk per probe ray whose candidate body is the
@@ -969,6 +973,12 @@ void comp_main()
                                     // The walk's stop (console 0xa24-0xa4c): the count + 1, then s_cmp_le_u32 cap (+0x78), count;
                                     // at the cap the flag v44 is all ones and the walk leaves.
                                     rq1_passes += 1u;
+                                    // Host candidate stop (header): ends the query as a finished one, no cap flag.
+                                    if (rq1_passes >= 4095u)
+                                    {
+                                        rq1.Abort();
+                                        break;
+                                    }
                                     if (_1165 <= rq1_passes)
                                     {
                                         _1499 = 4294967295u;
@@ -1875,6 +1885,12 @@ void comp_main()
                                 // The walk's stop (console 0x1834-0x1860): the count + 1, then s_cmp_le_u32 cap (+0x78), count;
                                 // at the cap the flag v46 is all ones and the walk leaves.
                                 rq2_passes += 1u;
+                                // Host candidate stop (header): ends the query as a finished one, no cap flag.
+                                if (rq2_passes >= 4095u)
+                                {
+                                    rq2.Abort();
+                                    break;
+                                }
                                 if (_1165 <= rq2_passes)
                                 {
                                     _5042 = 4294967295u;
@@ -2270,6 +2286,12 @@ void comp_main()
                                     // The walk's stop (console 0x2184-0x21b0): the count + 1, then s_cmp_le_u32 cap (+0x78), count;
                                     // at the cap the flag v48 is all ones and the walk leaves.
                                     rq3_passes += 1u;
+                                    // Host candidate stop (header): ends the query as a finished one, no cap flag.
+                                    if (rq3_passes >= 4095u)
+                                    {
+                                        rq3.Abort();
+                                        break;
+                                    }
                                     if (_1165 <= rq3_passes)
                                     {
                                         _7532 = 4294967295u;

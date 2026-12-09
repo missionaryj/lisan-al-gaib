@@ -1,3 +1,7 @@
+// Host candidate stop: each candidate loop also ends after 4095 candidates, the same way the loop ends when
+// Proceed() is done (the committed state as it stands, no cap flag, so the code after the walk takes the ray
+// as it would a finished one). A host pass is a candidate, not a node visit, so the console's own stop (kept
+// below, unchanged) let one ray run far longer here than on the console: a GPU hang (3592426e3e9142d8).
 // 3adb6fc86da11a5b, compute: ScreenProbes_TraceRays_RayBinning_BVH_Shared_ShaderBinning.
 //
 // The layer's translation of the console program with its walks left in, turned into HLSL
@@ -769,6 +773,12 @@ void comp_main()
                                         // The title's stop: a pass counted (0x8c0, 0xfdc), the walk left where the
                                         // count has reached the cap s50 (`v_cmp_le_u32 s50, v17` at 0x16cc).
                                         _q1_count += 1u;
+                                        // Host candidate stop (header): ends the query as a finished one, no cap flag.
+                                        if (_q1_count >= 4095u)
+                                        {
+                                            _q1.Abort();
+                                            break;
+                                        }
                                         if (_954 <= _q1_count)
                                         {
                                             _q1.Abort();
@@ -1315,6 +1325,12 @@ void comp_main()
                                     // The title's stop: a pass counted (0x1b60, 0x226c), the walk left where the count has
                                     // reached the cap s50 (`v_cmp_le_u32 s50, v34` at 0x2644).
                                     _q2_count += 1u;
+                                    // Host candidate stop (header): ends the query as a finished one, no cap flag.
+                                    if (_q2_count >= 4095u)
+                                    {
+                                        _q2.Abort();
+                                        break;
+                                    }
                                     if (_954 <= _q2_count)
                                     {
                                         _q2.Abort();
@@ -1507,6 +1523,12 @@ void comp_main()
                                         // The title's stop: a pass counted (0x28d0, 0x2fdc), the walk left where the count
                                         // has reached the cap s50 (`v_cmp_le_u32 s50, v35` at 0x33b4).
                                         _q3_count += 1u;
+                                        // Host candidate stop (header): ends the query as a finished one, no cap flag.
+                                        if (_q3_count >= 4095u)
+                                        {
+                                            _q3.Abort();
+                                            break;
+                                        }
                                         if (_954 <= _q3_count)
                                         {
                                             _q3.Abort();

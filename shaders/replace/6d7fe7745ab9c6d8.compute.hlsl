@@ -1,3 +1,7 @@
+// Host candidate stop: each candidate loop also ends after 4095 candidates, the same way the loop ends when
+// Proceed() is done (the committed state as it stands, no cap flag, so the code after the walk takes the ray
+// as it would a finished one). A host pass is a candidate, not a node visit, so the console's own stop (kept
+// below, unchanged) let one ray run far longer here than on the console: a GPU hang (3592426e3e9142d8).
 // 6d7fe7745ab9c6d8, compute: RaytraceVBuffer_RayBinning_ShaderBinning_Mixed_WithFar, the V-buffer of
 // traced hits (instance, primitive, barycentrics, record index) that the per-material shading reads.
 //
@@ -1049,6 +1053,12 @@ void comp_main()
                                                     // The title's stop (console 0xD44-0xD6C): a pass a candidate; at the cap (cb +0x1AC, _1013 <= the
                                                     // count) the cap flag is all ones and the query ends.
                                                     _12681 += 1u;
+                                                    // Host candidate stop (header): ends the query as a finished one, no cap flag.
+                                                    if (_12681 >= 4095u)
+                                                    {
+                                                        rq.Abort();
+                                                        break;
+                                                    }
                                                     if (_1013 <= _12681)
                                                     {
                                                         _13053 = 4294967295u;
@@ -2944,6 +2954,12 @@ void comp_main()
                                                         // The title's stop (console 0x2530-0x2538, 0x26F4): a pass a candidate; the query goes on while the cap
                                                         // (cb +0x1AC, _1013) > the count, else it ends.
                                                         _17110 += 1u;
+                                                        // Host candidate stop (header): ends the query as a finished one, no cap flag.
+                                                        if (_17110 >= 4095u)
+                                                        {
+                                                            rq.Abort();
+                                                            break;
+                                                        }
                                                         if (!(_1013 > _17110))
                                                         {
                                                             rq.Abort();
@@ -3808,6 +3824,12 @@ void comp_main()
                                                                     // The title's stop (console 0x62A8-0x62B0, 0x646C): a pass a candidate; the query goes on while the cap
                                                                     // (cb +0x1AC, _1013) > the count, else it ends.
                                                                     _20331 += 1u;
+                                                                    // Host candidate stop (header): ends the query as a finished one, no cap flag.
+                                                                    if (_20331 >= 4095u)
+                                                                    {
+                                                                        rq.Abort();
+                                                                        break;
+                                                                    }
                                                                     if (!(_1013 > _20331))
                                                                     {
                                                                         rq.Abort();
@@ -5745,6 +5767,12 @@ void comp_main()
                                                     // The title's stop (console 0x39D4-0x39FC): a pass a candidate; at the cap (cb +0x1AC, _1013 <= the
                                                     // count) the cap flag is all ones and the query ends.
                                                     _1183 += 1u;
+                                                    // Host candidate stop (header): ends the query as a finished one, no cap flag.
+                                                    if (_1183 >= 4095u)
+                                                    {
+                                                        rq.Abort();
+                                                        break;
+                                                    }
                                                     if (_1013 <= _1183)
                                                     {
                                                         _1564 = 4294967295u;
@@ -7604,6 +7632,12 @@ void comp_main()
                                                         // The title's stop (console 0x50C8-0x50D0, 0x528C): a pass a candidate; the query goes on while the cap
                                                         // (cb +0x1AC, _1013) > the count, else it ends.
                                                         _5521 += 1u;
+                                                        // Host candidate stop (header): ends the query as a finished one, no cap flag.
+                                                        if (_5521 >= 4095u)
+                                                        {
+                                                            rq.Abort();
+                                                            break;
+                                                        }
                                                         if (!(_1013 > _5521))
                                                         {
                                                             rq.Abort();
@@ -8399,6 +8433,12 @@ void comp_main()
                                                                     // The title's stop (console 0x79D8-0x79E0, 0x7B9C): a pass a candidate; the query goes on while the cap
                                                                     // (cb +0x1AC, _1013) > the count, else it ends.
                                                                     _8568 += 1u;
+                                                                    // Host candidate stop (header): ends the query as a finished one, no cap flag.
+                                                                    if (_8568 >= 4095u)
+                                                                    {
+                                                                        rq.Abort();
+                                                                        break;
+                                                                    }
                                                                     if (!(_1013 > _8568))
                                                                     {
                                                                         rq.Abort();
@@ -11279,6 +11319,12 @@ void comp_main()
                                                         // The title's stop (console 0xA4F4-0xA51C): a pass a candidate; at the cap (cb +0x1AC, _1013 <= the
                                                         // count) the cap flag is all ones and the query ends.
                                                         _26378 += 1u;
+                                                        // Host candidate stop (header): ends the query as a finished one, no cap flag.
+                                                        if (_26378 >= 4095u)
+                                                        {
+                                                            rq.Abort();
+                                                            break;
+                                                        }
                                                         if (_1013 <= _26378)
                                                         {
                                                             _26731 = 4294967295u;

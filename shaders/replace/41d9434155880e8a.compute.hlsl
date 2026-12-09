@@ -1,3 +1,7 @@
+// Host candidate stop: each candidate loop also ends after 4095 candidates, the same way the loop ends when
+// Proceed() is done (the committed state as it stands, no cap flag, so the code after the walk takes the ray
+// as it would a finished one). A host pass is a candidate, not a node visit, so the console's own stop (kept
+// below, unchanged) let one ray run far longer here than on the console: a GPU hang (3592426e3e9142d8).
 // 41d9434155880e8a, compute: RaytraceVBuffer_RayBinning_ShaderBinning_Mixed, the reflections' trace: the
 // V-buffer of traced hits (instance, primitive, barycentrics, record index) that the per-material shading
 // reads. Wave32, the console's 64-bit walk (image_bvh64_intersect_ray), three sites.
@@ -1260,6 +1264,12 @@ void comp_main()
                                                 // The title's stop (console 0xCEC-0xD14): a pass a candidate; at the cap (cb +0x1AC, _1008 <= the
                                                 // count) the cap flag is all ones and the query ends.
                                                 _5685 += 1u;
+                                                // Host candidate stop (header): ends the query as a finished one, no cap flag.
+                                                if (_5685 >= 4095u)
+                                                {
+                                                    rq.Abort();
+                                                    break;
+                                                }
                                                 if (_1008 <= _5685)
                                                 {
                                                     _6063 = 4294967295u;
@@ -4070,6 +4080,12 @@ void comp_main()
                                                 // The title's stop (console 0x24AC-0x24D4): a pass a candidate; at the cap (cb +0x1AC, _1008 <= the
                                                 // count) the cap flag is all ones and the query ends.
                                                 _1259 += 1u;
+                                                // Host candidate stop (header): ends the query as a finished one, no cap flag.
+                                                if (_1259 >= 4095u)
+                                                {
+                                                    rq.Abort();
+                                                    break;
+                                                }
                                                 if (_1008 <= _1259)
                                                 {
                                                     _1644 = 4294967295u;
@@ -7787,6 +7803,12 @@ void comp_main()
                                                     // The title's stop (console 0x4EDC-0x4F04): a pass a candidate; at the cap (cb +0x1AC, _1008 <= the
                                                     // count) the cap flag is all ones and the query ends.
                                                     _12462 += 1u;
+                                                    // Host candidate stop (header): ends the query as a finished one, no cap flag.
+                                                    if (_12462 >= 4095u)
+                                                    {
+                                                        rq.Abort();
+                                                        break;
+                                                    }
                                                     if (_1008 <= _12462)
                                                     {
                                                         _12815 = 4294967295u;

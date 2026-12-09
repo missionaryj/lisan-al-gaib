@@ -560,6 +560,66 @@ const BOUNDED: &[(&str, Bound)] = &[
     ("ff6fdf23ce0b9048", Bound::Screen), // SpatialFilter
 ];
 
+/// Programs whose indirect dispatches are clamped ([`bound_guarded`]) even
+/// though [`bounded`] lets them run as the title made them: the ray-traced
+/// indirect lighting (probe gathers, V-buffers, screen probes) and the
+/// screen-space pass between their barriers. Each group of these runs ray
+/// queries for a whole probe or tile, so a record nothing wrote (or wrote
+/// wrong) asking hundreds of thousands of groups runs for seconds: on an
+/// RX 9070 XT two GPU hangs (DRED: no page fault) stopped with 3592426e3e9142d8
+/// in flight, executed from the title's record unclamped. Clamped, such a
+/// record gets the bounds of the clamp (65,535 groups a dimension, 2^20 a
+/// dispatch, the list's budget); a sound one is unchanged. By hash, in order.
+const GUARDED: &[&str] = &[
+    "08e50a381bf0a55d", // RaytraceVBuffer_RayBinning_ShaderBinning_Shared
+    "0f9382de73901605", // ScreenProbes_TraceRays_BVH_Shared_ShaderBinning
+    "0fa0a1fcb90a8d21", // RaytraceVBuffer_ShaderBinning
+    "117143a278e9a631", // ScreenSpaceBentConesCheckerboard
+    "306e8053bb5c7b83", // ScreenProbes_TraceRays_RayBinning_BVH_Shared_ShaderBinning_WithFar
+    "3592426e3e9142d8", // Primary_GatherVBuffer_WithFar
+    "36f04a4ed0ad1d9b", // GatherAlphaVBuffer_WithFar
+    "381ef16494cc782d", // RaytraceVBuffer_ShaderBinning_WithFar
+    "3adb6fc86da11a5b", // ScreenProbes_TraceRays_RayBinning_BVH_Shared_ShaderBinning
+    "3d121c93c7f9a057", // GatherAlphaVBuffer
+    "41d9434155880e8a", // RaytraceVBuffer_RayBinning_ShaderBinning_Mixed
+    "6d7fe7745ab9c6d8", // RaytraceVBuffer_RayBinning_ShaderBinning_Mixed_WithFar
+    "8e5d070d8d4793ea", // RaytraceVBuffer_RayBinning_ShaderBinning_Shared_WithFar
+    "9ac4b1d124bf5473", // ScreenProbes_TraceRays_RayBinning_BVH_Mixed_ShaderBinning
+    "a74a0746279f960d", // IrradianceCache_GatherVBuffer
+    "aeb93e0888250bd3", // Primary_GatherVBuffer
+    "b58eb3ca6ee46427", // IrradianceCache_GatherVBuffer_WithFar
+    "ca91c1392fd098a4", // ScreenProbes_TraceRays_BVH_Shared_ShaderBinning_WithFar
+    "d5f6125b52723fc9", // ScreenProbes_TraceRays_BVH_Mixed_ShaderBinning_WithFar
+    "f22a76fcb967ee59", // ScreenProbes_TraceRays_RayBinning_BVH_Mixed_ShaderBinning_WithFar
+    "f76abe011ea678b3", // ScreenProbes_TraceRays_BVH_Mixed_ShaderBinning
+];
+
+/// Whether indirect dispatches of program `hash` are clamped although
+/// [`bounded`] would run them as made ([`GUARDED`]).
+pub(crate) fn guarded(hash: &str) -> bool {
+    GUARDED.binary_search(&hash).is_ok()
+}
+
+/// Records, in `list`, the clamp of the `records` dispatch records of
+/// `stride` bytes at `src` (bounded by `count` when given) into a place of
+/// the list's scratch buffer, for a program of [`GUARDED`]: the scratch
+/// buffer and where in it the records are, for the execution to read with
+/// the same signature, max count and count buffer. None, with nothing
+/// recorded, if the layout or the clamp does not allow it.
+pub(crate) fn bound_guarded(
+    list: &HostList,
+    src: (&ID3D12Resource, u64),
+    stride: u32,
+    records: u32,
+    count: Option<(&ID3D12Resource, u64)>,
+) -> Option<(ID3D12Resource, u64)> {
+    let spec = (2, stride, records.max(1));
+    let bytes = validate_layout(spec, src.1, count.map(|(_, off)| off))?;
+    let (c, budget) = (clamp()?, list.budget()?);
+    let (dst, at) = list.indirect_slot(bytes)?;
+    clamp_into_at(list, c, (&dst, at), budget, src, count, spec, 0).then_some((dst, at))
+}
+
 /// Whether an indirect dispatch of program `hash` is executed as the title
 /// made it, and why: every program but those of [`OVER`].
 pub(crate) fn bounded(hash: &str) -> Option<Bound> {
@@ -737,6 +797,32 @@ fn record_passes(c: &Clamp, l: &ID3D12GraphicsCommandList, budget: u64, passes: 
             l.SetComputeRootShaderResourceView(2, count_gpu);
             l.SetComputeRootUnorderedAccessView(3, dst_gpu);
             l.Dispatch(records.div_ceil(64), 1, 1);
+        }
+    }
+}
+
+#[cfg(test)]
+mod guarded_tests {
+    use super::*;
+
+    #[test]
+    fn guarded_is_sorted_and_unique() {
+        assert!(GUARDED.windows(2).all(|w| w[0] < w[1]), "GUARDED must be sorted for its binary search");
+    }
+
+    #[test]
+    fn every_guarded_program_is_found() {
+        for h in GUARDED {
+            assert!(guarded(h), "{h}");
+        }
+        assert!(!guarded("0000000000000000"));
+    }
+
+    #[test]
+    fn guarded_programs_otherwise_run_unclamped() {
+        // The guard matters only where `bounded` would run the record as made.
+        for h in GUARDED {
+            assert!(bounded(h).is_some(), "{h} is already executed in parts");
         }
     }
 }

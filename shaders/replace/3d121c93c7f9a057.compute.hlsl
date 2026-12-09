@@ -1,3 +1,7 @@
+// Host candidate stop: each candidate loop also ends after 4095 candidates, the same way the loop ends when
+// Proceed() is done (the committed state as it stands, no cap flag, so the code after the walk takes the ray
+// as it would a finished one). A host pass is a candidate, not a node visit, so the console's own stop (kept
+// below, unchanged) let one ray run far longer here than on the console: a GPU hang (3592426e3e9142d8).
 // 3d121c93c7f9a057, compute: GatherAlphaVBuffer.
 //
 // The layer's translation of the console program with its query sites as host ray queries (the translator's
@@ -503,6 +507,12 @@ void comp_main()
                                 // The title's stop (console 0x6dc-0x6e4): the count past 0xfffe ends the walk with the
                                 // cap flag all ones.
                                 site1_count = site1_count + 1u;
+                                // Host candidate stop (header): ends the query as a finished one, no cap flag.
+                                if (site1_count >= 4095u)
+                                {
+                                    _736.Abort();
+                                    break;
+                                }
                                 if (site1_count > 65534u)
                                 {
                                     _736.Abort();
@@ -1452,6 +1462,12 @@ void comp_main()
                             // The title's stop (console 0x2214 counts, 0x221c compares): the count reaching 0xffffffff
                             // ends the walk; nothing after it reads the count.
                             site2_count = site2_count + 1u;
+                            // Host candidate stop (header): ends the query as a finished one, no cap flag.
+                            if (site2_count >= 4095u)
+                            {
+                                _2265.Abort();
+                                break;
+                            }
                             if (site2_count == 4294967295u)
                             {
                                 _2265.Abort();
