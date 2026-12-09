@@ -597,7 +597,16 @@ const GUARDED: &[&str] = &[
 /// Whether indirect dispatches of program `hash` are clamped although
 /// [`bounded`] would run them as made ([`GUARDED`]).
 pub(crate) fn guarded(hash: &str) -> bool {
-    GUARDED.binary_search(&hash).is_ok()
+    guard_on() && GUARDED.binary_search(&hash).is_ok()
+}
+
+/// `LARP_RT_GUARD`: whether [`GUARDED`]'s dispatches are clamped (`1`) or run as the title
+/// made them (`0`, the default, as before larp-amd #873). Off by default: on an RX 7700 XT
+/// (2026-12-09) the clamp made the whole picture flicker in play, and with it off it did not;
+/// the ray loops' own 4,095-step stop in those programs' replacements stays either way.
+fn guard_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| matches!(std::env::var("LARP_RT_GUARD").ok().as_deref().map(str::trim), Some("1")))
 }
 
 /// Records, in `list`, the clamp of the `records` dispatch records of
@@ -813,9 +822,9 @@ mod guarded_tests {
     #[test]
     fn every_guarded_program_is_found() {
         for h in GUARDED {
-            assert!(guarded(h), "{h}");
+            assert!(GUARDED.binary_search(h).is_ok(), "{h}");
         }
-        assert!(!guarded("0000000000000000"));
+        assert!(!guarded("0000000000000000"), "never on for a program off the list");
     }
 
     #[test]
