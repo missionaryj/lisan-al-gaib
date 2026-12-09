@@ -35,6 +35,7 @@ struct Host {
     name: &'static str,
     amd: bool,
     rdna2: bool,
+    native_half: bool,
     max_wave: u32,
     env: &'static [(&'static str, &'static str)],
 }
@@ -45,13 +46,15 @@ struct Host {
 /// `wave_lanes`), and a card of 32-lane waves. A host with other settings
 /// keys on the sources (`shader_cache::keyed_by`).
 const HOSTS: &[Host] = &[
-    Host { name: "amd-wave64", amd: true, rdna2: false, max_wave: 64, env: &[] },
-    Host { name: "amd-wave64-hfl-on", amd: true, rdna2: false, max_wave: 64, env: &[("LARP_HEAP_FIRST_LANE", "1")] },
-    Host { name: "amd-wave64-mesh-exact", amd: true, rdna2: false, max_wave: 64, env: &[("LARP_MESH_COUNTS", "exact")] },
-    Host { name: "amd-wave32", amd: true, rdna2: false, max_wave: 32, env: &[] },
-    Host { name: "rdna2-wave64", amd: true, rdna2: true, max_wave: 64, env: &[] },
-    Host { name: "rdna2-wave64-hfl-off", amd: true, rdna2: true, max_wave: 64, env: &[("LARP_HEAP_FIRST_LANE", "0")] },
-    Host { name: "other-wave32", amd: false, rdna2: false, max_wave: 32, env: &[] },
+    Host { name: "amd-wave64", amd: true, rdna2: false, native_half: false, max_wave: 64, env: &[] },
+    Host { name: "amd-wave64-hfl-on", amd: true, rdna2: false, native_half: false, max_wave: 64, env: &[("LARP_HEAP_FIRST_LANE", "1")] },
+    Host { name: "amd-wave64-mesh-exact", amd: true, rdna2: false, native_half: false, max_wave: 64, env: &[("LARP_MESH_COUNTS", "exact")] },
+    Host { name: "amd-wave32", amd: true, rdna2: false, native_half: false, max_wave: 32, env: &[] },
+    Host { name: "rdna2-wave64", amd: true, rdna2: true, native_half: false, max_wave: 64, env: &[] },
+    Host { name: "rdna2-wave64-hfl-off", amd: true, rdna2: true, native_half: false, max_wave: 64, env: &[("LARP_HEAP_FIRST_LANE", "0")] },
+    Host { name: "rdna2-native-half-wave64", amd: true, rdna2: true, native_half: true, max_wave: 64, env: &[] },
+    Host { name: "rdna2-native-half-wave64-hfl-off", amd: true, rdna2: true, native_half: true, max_wave: 64, env: &[("LARP_HEAP_FIRST_LANE", "0")] },
+    Host { name: "other-wave32", amd: false, rdna2: false, native_half: false, max_wave: 32, env: &[] },
 ];
 
 /// The tool's folder: `LARP_CHECK_DIR`, else `larp-shader-check` in the
@@ -254,6 +257,7 @@ fn translation_profile() {
     }
     larp_shader::emit::set_host_amd(host.amd);
     larp_shader::emit::set_host_rdna2(host.rdna2);
+    larp_shader::emit::half_convert::set_native(host.native_half);
     larp_shader::emit::set_host_max_wave(host.max_wave);
     let (heap, title) = crate::descriptor::host::portable_view_limits();
     larp_shader::emit::set_view_heap_limit(heap);

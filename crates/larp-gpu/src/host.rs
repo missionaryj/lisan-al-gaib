@@ -1970,6 +1970,7 @@ fn create() -> windows::core::Result<Host> {
                 && options[1] != 0
         };
         let rdna2 = is_amd && crate::amdgen::rdna2_workarounds(generation, byte_offset_views);
+        let rdna4 = is_amd && matches!(generation, Some(crate::amdgen::AmdGen::Rdna4));
         larp_shader::emit::set_host_rdna2(rdna2);
         // f16 arithmetic and narrowing by the card's own 16-bit operations
         // (`larp_shader::emit::native_f16`), on cards whose driver runs native 16-bit shader
@@ -1992,6 +1993,18 @@ fn create() -> windows::core::Result<Host> {
             used = larp_shader::emit::native_f16(),
             "host device: native 16-bit operations for f16 narrowing (LARP_NATIVE_F16)"
         );
+        // The startup probes of `half_convert` (larp-amd #833): the host's own f32-to-f16
+        // conversion where its rounding matches the console's on this card, native half
+        // min/max/med3 and conversions where the driver runs 16-bit operations, and plain
+        // DXIL FMax/FMin where they keep -0 below +0.
+        larp_shader::emit::set_host_rdna4(rdna4);
+        let native_half = is_amd && crate::half_probe::matches(&device, &queue).unwrap_or(false);
+        let native_half_ops = is_amd && native16;
+        larp_shader::emit::half_convert::set_native(native_half);
+        larp_shader::emit::half_convert::set_native_ops(native_half_ops);
+        let native_min_max = is_amd && crate::half_probe::min_max_matches(&device, &queue).unwrap_or(false);
+        larp_shader::emit::half_convert::set_native_min_max(native_min_max);
+        tracing::info!(native_half, native_half_ops, native_min_max, rdna4, "host shader probes");
         if is_amd {
             let driver = adapter
                 .as_ref()

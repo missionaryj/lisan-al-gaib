@@ -2,10 +2,10 @@
 //! cool_fox 9a6c829d6 (whose `valu_tests` these follow):
 //!
 //! - Normalized buffer codes load as the float nearest their quotient
-//!   (`lower.rs` `norm_quotient`, `exact_norm`; VIctory da82e444). The
+//!   (`lower.rs` `norm_quotient`; VIctory da82e444). The
 //!   method itself is checked for every code of every width it takes, on
-//!   the CPU, by a model of the emitted arithmetic (`u32` integers,
-//!   conversions of integers below 2^24 to `f32`).
+//!   the CPU, against an independent integer division oracle (including
+//!   both orders of contraction).
 //! - d16 data through a typed view of an integer format the program picks
 //!   from the view heap keeps its 16 bits (`lower.rs` `integer_view`,
 //!   `shader.rs` `VIEW_INTEGER`; VIctory 4243a96a).
@@ -13,99 +13,33 @@
 //! On Windows, synthetic console programs are translated and run on the
 //! host GPU and on WARP, their results compared bit for bit.
 
-/// `(Q, r)`: `Q = floor(a * 2^32 / d)` as the translation computes it in
-/// 32 bits, `d = 2^w - 1`, and the remainder of `a * (2^32 mod d)` by `d`.
-fn quotient(a: u32, w: u32) -> (u32, u32) {
-    let d = (1u64 << w) - 1;
-    let (kk, r) = ((1u64 << 32) / d, (1u64 << 32) % d);
-    let mut q = a.wrapping_mul(kk as u32);
-    let mut rem = a;
-    if r != 1 {
-        let t = a.wrapping_mul(r as u32);
-        q = q.wrapping_add(t / d as u32);
-        rem = t % d as u32;
-    }
-    (q, rem)
-}
-
-/// A model of `Lower::norm_quotient` (widths but 11 and 12).
-fn model_quotient(a: u32, w: u32) -> u32 {
-    let (q, _) = quotient(a, w);
-    let top = ((q >> 8) as f32).to_bits();
-    let e = top >> 23;
-    let shift = if q < 1 << 24 { 0 } else { e.wrapping_sub(127 + 15) };
-    let up = (q << 1) >> shift & 1;
-    let m = (q >> shift) + up;
-    let scale = f32::from_bits((shift + 127 - 32) << 23);
-    (m as f32 * scale).to_bits()
-}
-
-/// A model of `Lower::exact_norm`.
-fn model_exact(a: u32, w: u32) -> u32 {
-    let d = (1u64 << w) - 1;
-    let kk = (1u64 << 32) / d;
-    let (mut q, mut rem) = quotient(a, w);
-    let mut bias = 127 + 23 - 32u32;
-    if kk < 1 << 24 && q < 1 << 24 {
-        let t = rem << 8;
-        q = (q << 8) | (t / d as u32);
-        rem = t % d as u32;
-        bias = 127 + 23 - 40;
-    }
-    let shift = 1 + (25..32).filter(|&bit| q >= 1 << bit).count() as u32;
-    let mant = q >> shift;
-    let half = q >> (shift - 1) & 1;
-    let rest = (q & ((1 << (shift - 1)) - 1)) | rem;
-    let up = half & if rest != 0 { 1 } else { mant & 1 };
-    let mant = mant + up;
-    let carry = mant >> 24;
-    let mant = mant >> carry;
-    let bits = (bias + shift + carry) << 23 | (mant & 0x7F_FFFF);
-    if a == 0 { 0 } else { bits }
-}
-
-/// The bits of the float nearest to `a / d`, ties to even, by exact
-/// integer comparison of the candidates around the host's quotient.
+/// Round the exact rational to a binary32 significand with integer division.
 fn nearest(a: u32, d: u32) -> u32 {
-    if a == 0 {
-        return 0;
-    }
-    let f = (f64::from(a) / f64::from(d)) as f32;
-    // |m * 2^e * d - a| as an exact rational over 2^-e: compare
-    // |m * d - a * 2^-e| at a common scale (the floats here lie in (0, 1)).
-    let error = |bits: u32| -> u128 {
-        let (exp, frac) = (bits >> 23 & 0xFF, bits & 0x7F_FFFF);
-        let m = u128::from(frac | 0x80_0000);
-        let k = 150 - exp; // value = m / 2^k
-        let lhs = m * u128::from(d);
-        let rhs = u128::from(a) << k;
-        lhs.abs_diff(rhs)
-    };
-    let b = f.to_bits();
-    let mut best = b;
-    for c in [b - 1, b + 1] {
-        let (ec, eb) = (error(c), error(best));
-        if ec < eb || (ec == eb && c & 1 == 0) {
-            best = c;
-        }
-    }
-    best
+    if a == 0 { return 0; }
+    let mut shift = d.ilog2() - a.ilog2();
+    if a << shift < d { shift += 1; }
+    let scaled = u64::from(a) << (23 + shift);
+    let den = u64::from(d);
+    let significand = scaled / den;
+    let twice_remainder = (scaled % den) * 2;
+    let up = twice_remainder > den || (twice_remainder == den && significand & 1 != 0);
+    ((127 - shift) << 23) + (significand as u32 + u32::from(up) - (1 << 23))
 }
 
-/// Every code of every width from 2 to 16 gives the nearest float by the
-/// method `norm_quotient` takes for its width, and by `exact_norm` for any.
+/// The high product is an exact binary scaling. Check every possible code,
+/// including both endpoints and widths 11 and 12, against an integer oracle.
 #[test]
 fn normalized_quotients_are_nearest_for_every_code() {
-    for w in 2..=16u32 {
-        let d = (1u32 << w) - 1;
-        for a in 0..d {
-            let want = nearest(a, d);
-            let exact = model_exact(a, w);
-            assert_eq!(exact, want, "exact_norm: {w}-bit code {a}: {exact:#010x}, want {want:#010x}");
-            if !matches!(w, 11 | 12) {
-                let got = model_quotient(a, w);
-                assert_eq!(got, want, "norm_quotient: {w}-bit code {a}: {got:#010x}, want {want:#010x}");
-            }
+    for w in 1..=16 {
+        let n = 1u32 << w;
+        let (hi, lo) = super::lower::norm_scales(w);
+        for a in 0..n {
+            let x = a as f32;
+            let want = nearest(a, n - 1);
+            let separated = x * hi + x * lo;
+            assert_eq!(separated.to_bits(), want, "{w}-bit code {a}");
+            assert_eq!(x.mul_add(lo, x * hi).to_bits(), want);
+            assert_eq!(x.mul_add(hi, x * lo).to_bits(), want);
         }
     }
 }
@@ -287,7 +221,16 @@ pub(super) mod gpu {
         let io = io::raise(&p, &native).expect("io::raise");
         if emitted {
             let c = crate::dxbc::Container { digest: [0; 16], version: (0, 0), size: 0, parts: Vec::new(), raw: &[] };
-            let shader = super::super::emit(&c, &native, &p, &st, &io, &res).expect("emit");
+            // Run the public path as a reference, then exercise the path
+            // that reuses the ordinary analysis. Keep the handle and branch
+            // observations of just the latter for the checks below.
+            let prior_handles = super::super::shader::HEAP_HANDLES.take();
+            let prior_widened = super::super::WIDENED.get();
+            let reference = super::super::emit(&c, &native, &p, &st, &io, &res).expect("reference emit");
+            super::super::shader::HEAP_HANDLES.set(prior_handles);
+            super::super::WIDENED.set(prior_widened);
+            let shader = super::super::emit_analyzed(&c, &native, &p, &st, &io, &res, true).expect("emit");
+            assert_eq!(shader, reference);
             if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
                 let mut copy = shader.dxil.clone();
                 v.validate(&mut copy).expect("DXIL validation failed");
@@ -1783,5 +1726,320 @@ pub(super) mod gpu {
             assert!(!ops.iter().any(|o| o.starts_with("handle 0x100a")), "no typed handle: {ops:?}");
             assert_eq!(ops.iter().filter(|o| *o == name).count(), 1, "{ops:?}");
         }
+    }
+
+    /// SMEM `s_buffer_load_dword{,x2,x4,x8,x16} s[dst..], s[base:base+3], s<soffset> offset:imm`
+    /// (`op`: 0x08=x1, 0x09=x2, 0x0a=x4, 0x0b=x8, 0x0c=x16; `soffset`: 125 for NULL).
+    const fn s_buffer_load(op: u8, dst: u8, base: u8, soffset: u8, offset: u32) -> [u32; 2] {
+        [
+            0x3D << 26 | (op as u32) << 18 | (dst as u32) << 6 | (base as u32 >> 1),
+            (soffset as u32) << 25 | (offset & 0x1F_FFFF),
+        ]
+    }
+
+    /// Builds a 1-thread compute shader with table entry 0 as a raw UAV
+    /// (`s[8:11]`) and table entry 1 (`byte offset 32`) as `read_kind`
+    /// (`s[12:15]`), loading `count` dwords via `s_buffer_load` (`op`) at byte
+    /// offset `s0` into `s[16..16+count]` and storing all `count` dwords to
+    /// bytes `0..4*count` of the UAV.
+    fn build_sbuffer_load_cs(op: u8, count: u8, read_kind: ResourceType) -> (HostShader, Vec<String>) {
+        let mut words = vec![
+            // s5 = 0 (table high dword), s6 = 32 (entry 1 byte offset)
+            s_mov_b32(5, 0x80),
+            s_mov_b32(6, 128 + 32),
+        ];
+        // s[8:11] = table[0] (UAV), s[12:15] = table[1] (SRV or CBV)
+        words.extend_from_slice(&s_load_dwordx4(8, 4));
+        words.extend_from_slice(&s_load_dwordx4_at(12, 4, 6));
+        // s[16..16+count] = s_buffer_load(s[12:15], soffset=s0, offset=0)
+        words.extend_from_slice(&s_buffer_load(op, 16, 12, 0, 0));
+        for k in 0..count {
+            words.push(vop1(0x001, 0, sgpr(16 + k)));
+            words.extend_from_slice(&buffer_store_dword(0, 8, 4 * u16::from(k)));
+        }
+        words.push(S_ENDPGM);
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 4,
+            layout: vec![
+                RootParam {
+                    root: RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 4,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 4,
+                    slot: 1,
+                },
+            ],
+            used: vec![
+                UsedResource {
+                    kind: ResourceType::Uav,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 4,
+                    user_data: 4,
+                    slot: 1,
+                },
+                UsedResource {
+                    kind: read_kind,
+                    root: RootType::Table,
+                    table_offset_dwords: 8,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 4,
+                    user_data: 4,
+                    slot: 1,
+                },
+            ],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 5 << 1, // 5 user SGPRs: s0..s4
+                threads: [1, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let io = io::raise(&p, &native).expect("io::raise");
+        let (l, ops) = super::super::shader::recording(|| {
+            lower::lower(&lower::Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            })
+            .expect("lower")
+        });
+        let shader = HostShader {
+            stage: HwStage::Cs,
+            dxil: l.dxil,
+            user_data: l.user_data,
+            static_samplers: Vec::new(),
+            samplers: l.samplers,
+            root_cbvs: l.root_cbvs,
+            root_srvs: l.root_srvs,
+            root_uavs: l.root_uavs,
+            root_indexed_views: res.root_indexed_views.clone(),
+            half_views: l.half_views,
+            half_accesses: l.half_accesses,
+            lds_meetings: l.lds_meetings,
+            constant_reads: l.constant_reads,
+            slot_views: l.slot_views,
+        };
+        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            let mut copy = shader.dxil.clone();
+            v.validate(&mut copy).expect("DXIL validation failed");
+        }
+        (shader, ops)
+    }
+
+    #[test]
+    fn s_buffer_load_vectorizes_srv_and_dynamic_cbv_into_wide_raw_loads() {
+        let count_raw_loads = |op: u8, count: u8, kind: ResourceType| -> usize {
+            let (_, ops) = build_sbuffer_load_cs(op, count, kind);
+            ops.iter().filter(|o| o.as_str() == "rawBufferLoad.f32").count()
+        };
+        // Relative to x1 (1 data rawBufferLoad), x2 and x4 still emit 1 data
+        // rawBufferLoad (mask 3 / 15), x8 emits 2 (+1), and x16 emits 4 (+3).
+        let srv_x1 = count_raw_loads(0x08, 1, ResourceType::Srv);
+        assert_eq!(count_raw_loads(0x09, 2, ResourceType::Srv), srv_x1, "s_buffer_load_dwordx2 SRV");
+        assert_eq!(count_raw_loads(0x0a, 4, ResourceType::Srv), srv_x1, "s_buffer_load_dwordx4 SRV");
+        assert_eq!(count_raw_loads(0x0b, 8, ResourceType::Srv), srv_x1 + 1, "s_buffer_load_dwordx8 SRV");
+        assert_eq!(count_raw_loads(0x0c, 16, ResourceType::Srv), srv_x1 + 3, "s_buffer_load_dwordx16 SRV");
+
+        // Dynamic-offset table CBV vectorizes identically in 4-dword chunks.
+        let cbv_x1 = count_raw_loads(0x08, 1, ResourceType::Cbv);
+        assert_eq!(count_raw_loads(0x09, 2, ResourceType::Cbv), cbv_x1, "s_buffer_load_dwordx2 CBV");
+        assert_eq!(count_raw_loads(0x0a, 4, ResourceType::Cbv), cbv_x1, "s_buffer_load_dwordx4 CBV");
+        assert_eq!(count_raw_loads(0x0b, 8, ResourceType::Cbv), cbv_x1 + 1, "s_buffer_load_dwordx8 CBV");
+    }
+
+    #[test]
+    fn s_buffer_load_vector_loads_match_d3d12_for_aligned_and_partial_oob() {
+        let src_words: [u32; 6] = [
+            0x1122_3344,
+            0x5566_7788,
+            0x99AA_BBCC,
+            0xDDEE_FF00,
+            0x1357_9BDF,
+            0x2468_ACE0,
+        ];
+        let (shader_x4, _) = build_sbuffer_load_cs(0x0a, 4, ResourceType::Srv);
+        let (shader_x8, _) = build_sbuffer_load_cs(0x0b, 8, ResourceType::Srv);
+
+        let run_case = |host: &Host, shader: &HostShader, byte_offset: u32, out_dwords: usize| -> Result<Vec<u32>, String> {
+            let (root, pso) = host.compute_pipeline(shader)?;
+            let device = &host.device;
+            // SAFETY: D3D12 calls on live objects with valid descriptions;
+            // resources outlive execution (fenced before readback).
+            unsafe {
+                let queue: ID3D12CommandQueue = device
+                    .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                        Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                        ..Default::default()
+                    })
+                    .map_err(|e| e.to_string())?;
+                let alloc: ID3D12CommandAllocator =
+                    device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).map_err(|e| e.to_string())?;
+                let list: ID3D12GraphicsCommandList =
+                    device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).map_err(|e| e.to_string())?;
+                let target = buffer(device, 256, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                let src = buffer(device, 24, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+                let lists = buffer(device, 256, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+                let zeros = buffer(device, 1 << 16, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
+                let back = buffer(device, (4 * out_dwords) as u64, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+
+                let mut p = std::ptr::null_mut();
+                src.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
+                std::ptr::copy_nonoverlapping(src_words.as_ptr(), p.cast::<u32>(), src_words.len());
+                src.Unmap(0, None);
+
+                let mut lp = std::ptr::null_mut();
+                lists.Map(0, None, Some(&mut lp)).map_err(|e| e.to_string())?;
+                std::ptr::write_bytes(lp.cast::<u8>(), 0, 256);
+                // table[0] -> heap slot 0 (UAV), table[1] -> heap slot 2 (24-byte raw SRV)
+                lp.cast::<u32>().write(0);
+                lp.cast::<u32>().add(1).write(2);
+                lists.Unmap(0, None);
+
+                let heap: ID3D12DescriptorHeap = device
+                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                        NumDescriptors: 8,
+                        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                        NodeMask: 0,
+                    })
+                    .map_err(|e| e.to_string())?;
+                let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+                let cpu = heap.GetCPUDescriptorHandleForHeapStart();
+                let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_TYPELESS,
+                    ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                    Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_UAV {
+                            FirstElement: 0,
+                            NumElements: 64,
+                            Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                            ..Default::default()
+                        },
+                    },
+                };
+                device.CreateUnorderedAccessView(&target, None, Some(&uav), cpu);
+                let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_TYPELESS,
+                    ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_SRV {
+                            FirstElement: 0,
+                            NumElements: src_words.len() as u32,
+                            Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                            ..Default::default()
+                        },
+                    },
+                };
+                device.CreateShaderResourceView(&src, Some(&srv), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + 2 * step });
+
+                list.SetDescriptorHeaps(&[Some(heap.clone())]);
+                list.SetComputeRootSignature(&root);
+                list.SetPipelineState(&pso);
+                let mut views: Vec<(u8, u8)> = shader
+                    .root_cbvs
+                    .iter()
+                    .map(|&r| (r, 0))
+                    .chain(shader.root_srvs.iter().map(|&r| (r, 1)))
+                    .chain(shader.root_uavs.iter().map(|&r| (r, 2)))
+                    .collect();
+                views.sort_unstable();
+                views.dedup();
+                let zero_va = zeros.GetGPUVirtualAddress();
+                for (k, &(slot, kind)) in views.iter().enumerate() {
+                    let param = 1 + k as u32;
+                    match kind {
+                        0 => list.SetComputeRootConstantBufferView(param, zero_va),
+                        1 if slot == super::super::SLOT_TABLES => {
+                            list.SetComputeRootShaderResourceView(param, lists.GetGPUVirtualAddress())
+                        }
+                        1 => list.SetComputeRootShaderResourceView(param, zero_va),
+                        _ => unreachable!(),
+                    }
+                }
+                let dwords = shader.user_data_dwords().max(1) as usize;
+                let mut ud = vec![0u32; dwords];
+                for u in &shader.user_data {
+                    ud[u.index as usize] = match (u.root, u.slot) {
+                        (RootType::Constants, 0) if u.dword == 0 => byte_offset,
+                        _ => 0,
+                    };
+                }
+                list.SetComputeRoot32BitConstants(0, ud.len() as u32, ud.as_ptr().cast(), 0);
+                list.Dispatch(1, 1, 1);
+                list.ResourceBarrier(&[transition(
+                    &target,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+                list.CopyBufferRegion(&back, 0, &target, 0, (4 * out_dwords) as u64);
+                list.Close().map_err(|e| e.to_string())?;
+                queue.ExecuteCommandLists(&[Some(list.cast().map_err(|e| e.to_string())?)]);
+                let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(|e| e.to_string())?;
+                queue.Signal(&fence, 1).map_err(|e| e.to_string())?;
+                while fence.GetCompletedValue() < 1 {
+                    if let Err(e) = device.GetDeviceRemovedReason() {
+                        return Err(format!("device removed: {e}"));
+                    }
+                    std::thread::yield_now();
+                }
+                let mut rp = std::ptr::null_mut();
+                back.Map(0, None, Some(&mut rp)).map_err(|e| e.to_string())?;
+                let out = std::slice::from_raw_parts(rp.cast::<u32>(), out_dwords).to_vec();
+                back.Unmap(0, None);
+                Ok(out)
+            }
+        };
+
+        let mut ran = 0usize;
+        for (backend, warp) in [("hardware", false), ("WARP", true)] {
+            let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+            let Ok(host) = device(warp) else { continue };
+            ran += 1;
+            assert_eq!(
+                run_case(&host, &shader_x4, 8, 4).expect(backend),
+                vec![0x99AA_BBCC, 0xDDEE_FF00, 0x1357_9BDF, 0x2468_ACE0],
+                "{backend}: aligned x4"
+            );
+            assert_eq!(
+                run_case(&host, &shader_x4, 16, 4).expect(backend),
+                vec![0x1357_9BDF, 0x2468_ACE0, 0, 0],
+                "{backend}: partial OOB x4 must zero trailing components"
+            );
+            assert_eq!(
+                run_case(&host, &shader_x4, 64, 4).expect(backend),
+                vec![0, 0, 0, 0],
+                "{backend}: full OOB x4"
+            );
+            assert_eq!(
+                run_case(&host, &shader_x8, 0, 8).expect(backend),
+                vec![0x1122_3344, 0x5566_7788, 0x99AA_BBCC, 0xDDEE_FF00, 0x1357_9BDF, 0x2468_ACE0, 0, 0],
+                "{backend}: x8 spanning buffer end"
+            );
+        }
+        assert!(ran > 0, "expected at least one D3D12 backend (hardware or WARP)");
     }
 }

@@ -79,6 +79,7 @@ pub mod cardzones;
 mod fillclose;
 mod formatviews;
 mod halves;
+mod half_probe;
 pub mod hdr;
 pub(crate) mod hudless;
 mod host;

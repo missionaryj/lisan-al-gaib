@@ -459,7 +459,7 @@ impl Module {
     /// A new instruction at the end of `out`.
     fn make(&mut self, out: &mut Vec<u32>, ty: Ty, op: Op) -> V {
         let i = self.insts.len() as u32;
-        self.insts.push(Inst { ty, op });
+        self.insts.push(Inst { ty, op, flags: 0 });
         out.push(i);
         V::Inst(i)
     }

@@ -96,6 +96,10 @@ fn host_values(hash: &mut blake3::Hasher) {
         u8::from(larp_shader::emit::heap_first_lane()),
         u8::from(larp_shader::emit::loop_exit()),
         u8::from(larp_shader::emit::join_edges()),
+        u8::from(larp_shader::emit::half_convert::native()),
+        u8::from(larp_shader::emit::half_convert::native_ops()),
+        u8::from(larp_shader::emit::half_convert::native_min_max()),
+        u8::from(larp_shader::emit::host_is_rdna4()),
     ]);
     // And the widest waves the host runs: a host of 64-lane waves retries
     // with the 32-lane forms what does not translate for 64.

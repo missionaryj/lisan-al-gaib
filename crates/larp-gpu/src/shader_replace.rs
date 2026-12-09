@@ -10,6 +10,8 @@
 //! they looked for, when none is found or it cannot be read ([`open`]):
 //! the programs the layer runs are those with their replacements.
 //!
+//! A diagnostics build uses `diagnostics/<hash>.<stage>.dxil` when supplied,
+//! so that only that build counts ray positions on the GPU.
 //! The folder holds `<hash>.<stage>.dxil`: the 16 hex digits the layer
 //! prints for a program, and `vertex`, `pixel`, `compute` or `mesh`. Only
 //! the code is replaced: the translation still runs (or comes from the
@@ -231,6 +233,11 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
     let (interfaces, paths): (Vec<PathBuf>, Vec<PathBuf>) =
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "interface"));
     for path in paths {
+        #[cfg(feature = "diagnostics")]
+        let path = {
+            let variant = dir.join("diagnostics").join(path.file_name().unwrap_or_default());
+            if variant.is_file() { variant } else { path }
+        };
         match load(&path) {
             Ok((key, file)) => {
                 files.insert(key, file);

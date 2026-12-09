@@ -162,10 +162,14 @@ enum Op {
     CmpXchg(V, V, V),
 }
 
+/// LLVM 3.7 FastMathFlags bit for `arcp` (allow reciprocal on `fdiv`).
+pub(crate) const FMF_ARCP: u8 = 1 << 4;
+
 #[derive(Debug, Clone)]
 struct Inst {
     ty: Ty,
     op: Op,
+    flags: u8,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -211,9 +215,14 @@ enum MdDef {
 
 #[derive(Default)]
 pub(crate) struct Module {
+    /// Bounds established by the host's descriptor ABI. These facts apply
+    /// only to the SSA results explicitly recorded by the lowering.
+    host_bounds: HashMap<V, u32>,
     types: Vec<TypeDef>,
     type_ids: HashMap<TypeDef, u32>,
     consts: Vec<(Ty, Const)>,
+    /// IDs of small i32 constants, including the common DXIL opcodes.
+    small_i32: Vec<Option<V>>,
     const_ids: HashMap<(Ty, Const), u32>,
     globals: Vec<Global>,
     funcs: Vec<Func>,
@@ -241,11 +250,11 @@ impl Module {
     pub fn int(&mut self, bits: u32) -> Ty {
         self.ty(TypeDef::Int(bits))
     }
-    pub fn float(&mut self) -> Ty {
-        self.ty(TypeDef::Float)
-    }
     pub fn half(&mut self) -> Ty {
         self.ty(TypeDef::Half)
+    }
+    pub fn float(&mut self) -> Ty {
+        self.ty(TypeDef::Float)
     }
     pub fn double(&mut self) -> Ty {
         self.ty(TypeDef::Double)
@@ -284,8 +293,18 @@ impl Module {
         self.constant(ty, Const::Int(v))
     }
     pub fn i32(&mut self, v: u32) -> V {
+        if let Some(Some(id)) = self.small_i32.get(v as usize) {
+            return *id;
+        }
         let t = self.int(32);
-        self.int_const(t, i64::from(v as i32))
+        let id = self.int_const(t, i64::from(v as i32));
+        if v < 256 {
+            if self.small_i32.is_empty() {
+                self.small_i32.resize(256, None);
+            }
+            self.small_i32[v as usize] = Some(id);
+        }
+        id
     }
     pub fn i8(&mut self, v: u8) -> V {
         let t = self.int(8);
@@ -314,11 +333,71 @@ impl Module {
         self.constant(ty, Const::Aggregate(ids))
     }
 
+    pub(super) fn host_u32_bound(&mut self, value: V, maximum: u32) {
+        if let V::Inst(_) = value {
+            self.host_bounds
+                .entry(value)
+                .and_modify(|v| *v = (*v).min(maximum))
+                .or_insert(maximum);
+        }
+    }
+
+    /// Inclusive unsigned bound for a dword offset. Limit the walk through
+    /// the expression tree, and take the full range where arithmetic may wrap.
+    pub(super) fn u32_upper_bound(&self, value: V, depth: u8) -> u32 {
+        if let Some(k) = self.int_value(value) {
+            return k as u32;
+        }
+        let V::Inst(i) = value else { return u32::MAX };
+        if let Some(&known) = self.host_bounds.get(&value) {
+            return known;
+        }
+        if depth == 0 {
+            return u32::MAX;
+        }
+        let bound = |v| self.u32_upper_bound(v, depth - 1);
+        let literal = |v| self.int_value(v).map(|k| k as u32);
+        match &self.insts[i as usize].op {
+            Op::Bin(op, a, b) => {
+                let (a, b) = (*a, *b);
+                match op {
+                    Bin::LShr => literal(b).filter(|&s| s < 32).map_or(u32::MAX, |s| bound(a) >> s),
+                    Bin::Shl => literal(b).filter(|&s| s < 32).map_or(u32::MAX, |s| bound(a).saturating_mul(1 << s)),
+                    Bin::And => literal(b).or_else(|| literal(a)).unwrap_or(u32::MAX),
+                    Bin::Add => bound(a).saturating_add(bound(b)),
+                    Bin::Mul => bound(a).saturating_mul(bound(b)),
+                    _ => u32::MAX,
+                }
+            }
+            Op::Call(f, args) if self.funcs[*f as usize].name == "dx.op.binary.i32"
+                && args.len() == 3 && literal(args[0]) == Some(40) => {
+                literal(args[2]).or_else(|| literal(args[1])).unwrap_or(u32::MAX)
+            }
+            Op::Select(_, yes, no) => bound(*yes).max(bound(*no)),
+            Op::Cast(Cast::ZExt, x) => match self.types[self.type_of(*x).0 as usize] {
+                TypeDef::Int(bits) if bits < 32 => (1 << bits) - 1,
+                _ => u32::MAX,
+            },
+            _ => u32::MAX,
+        }
+    }
+
     /// The value of an integer constant; `None` for anything else.
     pub fn int_value(&self, v: V) -> Option<i64> {
         match v {
             V::Const(i) => match self.consts[i as usize].1 {
                 Const::Int(x) => Some(x),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// The value of an f32 constant; `None` for anything else.
+    pub fn float_value(&self, v: V) -> Option<f32> {
+        match v {
+            V::Const(i) => match self.consts[i as usize].1 {
+                Const::Float(bits) => Some(f32::from_bits(bits)),
                 _ => None,
             },
             _ => None,
@@ -432,8 +511,12 @@ impl Module {
     }
 
     fn push(&mut self, block: usize, ty: Ty, op: Op) -> V {
+        self.push_flags(block, ty, op, 0)
+    }
+
+    fn push_flags(&mut self, block: usize, ty: Ty, op: Op, flags: u8) -> V {
         let i = self.insts.len() as u32;
-        self.insts.push(Inst { ty, op });
+        self.insts.push(Inst { ty, op, flags });
         // Terminators are kept apart, so a block can still grow at its end.
         self.blocks[block].body.push(i);
         V::Inst(i)
@@ -442,6 +525,11 @@ impl Module {
     pub fn bin(&mut self, block: usize, op: Bin, a: V, b: V) -> V {
         let ty = self.type_of(a);
         self.push(block, ty, Op::Bin(op, a, b))
+    }
+
+    pub fn bin_flags(&mut self, block: usize, op: Bin, a: V, b: V, flags: u8) -> V {
+        let ty = self.type_of(a);
+        self.push_flags(block, ty, Op::Bin(op, a, b), flags)
     }
     pub fn cast(&mut self, block: usize, op: Cast, v: V, to: Ty) -> V {
         self.push(block, to, Op::Cast(op, v))
@@ -462,6 +550,17 @@ impl Module {
         };
         self.push(block, ty, Op::Extract(agg, index))
     }
+    /// Reusing a declaration also skips interning its function and pointer types.
+    /// On a signature mismatch the caller still interns both types in the original order.
+    pub fn matches_op(&self, func: V, ret: Ty, opcode_ty: Ty, args: &[V]) -> bool {
+        let V::Func(f) = func else { return false };
+        let TypeDef::Func(r, params) = &self.types[self.funcs[f as usize].ty.0 as usize] else {
+            return false;
+        };
+        *r == ret && params.len() == args.len() + 1 && params[0] == opcode_ty
+            && params[1..].iter().copied().eq(args.iter().map(|&a| self.type_of(a)))
+    }
+
     pub fn call(&mut self, block: usize, f: V, args: Vec<V>) -> V {
         let V::Func(i) = f else {
             panic!("call of a non-function")
@@ -477,6 +576,7 @@ impl Module {
         self.insts.push(Inst {
             ty,
             op: Op::Phi(Vec::new()),
+            flags: 0,
         });
         self.blocks[block].phis.push(i);
         V::Inst(i)
@@ -1021,7 +1121,12 @@ impl Module {
         w.record(
             3,
             &chars(
-                "e-m:e-p:32:32-i1:32-i8:32-i16:32-i32:32-i64:64-f16:32-f32:32-f64:64-n8:16:32:64",
+                if self.type_ids.contains_key(&TypeDef::Half) {
+                    // DXIL native low precision uses natural 8- and 16-bit alignment.
+                    "e-m:e-p:32:32-i1:32-i8:8-i16:16-i32:32-i64:64-f16:16-f32:32-f64:64-n8:16:32:64"
+                } else {
+                    "e-m:e-p:32:32-i1:32-i8:32-i16:32-i32:32-i64:64-f16:32-f32:32-f64:64-n8:16:32:64"
+                },
             ),
         );
         let first_const = (self.globals.len() + self.funcs.len()) as u64;
@@ -1253,7 +1358,13 @@ impl Module {
                     u64::from(inst_id - a)
                 };
                 match &inst.op {
-                    Op::Bin(op, a, b) => w.record(2, &[rel(*a), rel(*b), *op as u64]),
+                    Op::Bin(op, a, b) => {
+                        if inst.flags != 0 {
+                            w.record(2, &[rel(*a), rel(*b), *op as u64, u64::from(inst.flags)]);
+                        } else {
+                            w.record(2, &[rel(*a), rel(*b), *op as u64]);
+                        }
+                    }
                     Op::Cast(op, v) => w.record(3, &[rel(*v), u64::from(inst.ty.0), *op as u64]),
                     Op::Cmp(p, a, b) => w.record(28, &[rel(*a), rel(*b), u64::from(*p)]),
                     Op::Select(c, t, f) => w.record(29, &[rel(*t), rel(*f), rel(*c)]),
@@ -1527,6 +1638,34 @@ mod tests {
         let _ = m.write();
     }
 
+    #[test]
+    fn address_bounds_keep_wrapping_offsets() {
+        let mut m = Module::default();
+        let b = m.new_block();
+        let word = m.int(32);
+        let x = m.undef(word);
+        let mask = m.i32(0xff);
+        let two = m.i32(2);
+        let bias = m.i32(12);
+        let byte = m.bin(b, Bin::And, x, mask);
+        let scaled = m.bin(b, Bin::Shl, byte, two);
+        let end = m.bin(b, Bin::Add, scaled, bias);
+        assert_eq!(m.u32_upper_bound(end, 5), 255 * 4 + 12);
+        let negative = m.i32(u32::MAX - 3);
+        let may_wrap = m.bin(b, Bin::Add, byte, negative);
+        let arbitrary = m.bin(b, Bin::Shl, x, two);
+        for unknown in [x, may_wrap, arbitrary] {
+            assert_eq!(m.u32_upper_bound(unknown, 5), u32::MAX);
+        }
+        assert_eq!(m.u32_upper_bound(end, 1), u32::MAX);
+        let shift = m.bin(b, Bin::Xor, x, mask);
+        m.host_u32_bound(shift, 128);
+        let sum = m.bin(b, Bin::Add, scaled, shift);
+        assert_eq!(m.u32_upper_bound(sum, 5), 255 * 4 + 128);
+        let product = m.bin(b, Bin::Mul, byte, shift);
+        assert_eq!(m.u32_upper_bound(product, 5), 255 * 128);
+    }
+
     fn make_module_with_discard() -> (Module, V) {
         let mut m = Module::default();
         let void = m.void();
@@ -1749,6 +1888,39 @@ mod tests {
                 other => panic!("expected Phi, got {other:?}"),
             }
             assert!(!m.write().is_empty());
+        }
+    }
+}
+
+#[cfg(test)]
+mod declaration_cache_tests {
+    use super::*;
+
+    #[test]
+    fn opcode_declaration_checks_return_type_and_all_parameters() {
+        let mut m = Module::default();
+        let word = m.int(32);
+        let float = m.float();
+        let signature = m.func_ty(float, vec![word, word, float]);
+        let func = m.function("dx.op.test.f32", signature, None, false);
+        let integer_arg = m.i32(3);
+        let float_arg = m.f32(0);
+        let args = [integer_arg, float_arg];
+        assert!(m.matches_op(func, float, word, &args));
+        assert!(!m.matches_op(func, word, word, &args));
+        assert!(!m.matches_op(func, float, float, &args));
+        assert!(!m.matches_op(func, float, word, &[float_arg, integer_arg]));
+        assert!(!m.matches_op(func, float, word, &[integer_arg]));
+    }
+
+    #[test]
+    fn cached_integers_use_the_original_constant_ids() {
+        let mut m = Module::default();
+        let word = m.int(32);
+        for value in [0_u32, 1, 255, 256, u32::MAX] {
+            let existing = m.int_const(word, i64::from(value as i32));
+            assert_eq!(m.i32(value), existing);
+            assert_eq!(m.i32(value), existing);
         }
     }
 }

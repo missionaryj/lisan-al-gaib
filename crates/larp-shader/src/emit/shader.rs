@@ -226,6 +226,8 @@ pub(crate) mod flags {
     pub const EARLY_DEPTH: u64 = 1 << 3;
     pub const STENCIL_REF: u64 = 1 << 11;
     pub const TYPED_UAV_LOADS: u64 = 1 << 13;
+    // UseNativeLowPrecision and LowPrecisionPresent are both required.
+    pub const NATIVE_LOW_PRECISION: u64 = (1 << 23) | (1 << 5);
     pub const WAVE_OPS: u64 = 1 << 19;
     pub const BARYCENTRICS: u64 = 1 << 22;
     pub const INT64: u64 = 1 << 20;
@@ -306,6 +308,8 @@ pub fn view_title_limit() -> u32 {
 
 pub(crate) struct Shader {
     pub m: Module,
+    /// Overloaded DXIL declarations already used by this shader.
+    op_decls: std::collections::HashMap<String, V>,
     pub t: Types,
     pub pixel: bool,
     pub inputs: Vec<SigElement>,
@@ -395,6 +399,7 @@ impl Shader {
         let entry = m.new_block();
         Shader {
             m,
+            op_decls: Default::default(),
             t: Types {
                 void,
                 i1,
@@ -498,7 +503,10 @@ impl Shader {
                 let at = if opcode == 78 { 2 } else { 1 };
                 let most = if matches!(opcode, 68 | 69) { 0x07ff_ffff } else { 0x7fff_ffc0 };
                 let i32t = self.t.i32;
-                if args.len() > at && self.m.type_of(args[at]) == i32t {
+                if args.len() > at
+                    && self.m.type_of(args[at]) == i32t
+                    && self.m.u32_upper_bound(args[at], 5) > most
+                {
                     let last = self.m.i32(most);
                     let v = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[args[at], last]);
                     let mut all = args.to_vec();
@@ -511,15 +519,25 @@ impl Shader {
             }
             _ => args,
         };
-        let mut params = vec![self.t.i32];
-        params.extend(args.iter().map(|&a| self.m.type_of(a)));
-        let fty = self.m.func_ty(ret, params);
-        self.m.ptr(fty);
-        let f = self
-            .m
-            .function(&format!("dx.op.{name}"), fty, Some(attr), false);
-        let mut all = vec![self.m.i32(opcode)];
-        all.extend(args);
+        let cached = self.op_decls.get(name).copied();
+        let f = match cached {
+            Some(f) if self.m.matches_op(f, ret, self.t.i32, args) => f,
+            _ => {
+                let mut params = Vec::with_capacity(args.len() + 1);
+                params.push(self.t.i32);
+                params.extend(args.iter().map(|&a| self.m.type_of(a)));
+                let fty = self.m.func_ty(ret, params);
+                self.m.ptr(fty);
+                let f = self.m.function(&format!("dx.op.{name}"), fty, Some(attr), false);
+                if cached.is_none() {
+                    self.op_decls.insert(name.to_owned(), f);
+                }
+                f
+            }
+        };
+        let mut all = Vec::with_capacity(args.len() + 1);
+        all.push(self.m.i32(opcode));
+        all.extend_from_slice(args);
         self.m.call(block, f, all)
     }
 
@@ -828,6 +846,7 @@ impl Shader {
             let used = self.m.usage();
             for (flag, used) in [
                 (flags::WAVE_OPS, used.wave_ops),
+                (flags::NATIVE_LOW_PRECISION, used.native_half),
                 (flags::INT64, used.int64),
                 (flags::TYPED_UAV_LOADS, used.typed_uav_loads),
                 (flags::RESOURCE_HEAP, used.heap_views),
@@ -1209,6 +1228,9 @@ impl Shader {
         }
         if self.flags & flags::RAYTRACING_TIER_1_1 != 0 {
             features |= 0x10_0000;
+        }
+        if self.flags & flags::NATIVE_LOW_PRECISION != 0 {
+            features |= 0x4_0000;
         }
         let sfi0 = features.to_le_bytes();
         let isg1 = container::signature(&self.inputs, true);
