@@ -89,6 +89,7 @@ pub mod list;
 mod loopreport;
 pub mod object;
 pub mod overlay;
+mod output_mode;
 pub mod pipeline;
 mod primitive;
 pub mod query;
@@ -133,6 +134,7 @@ pub mod wcdemand;
 #[cfg(feature = "diagnostics")]
 mod writers;
 
+pub use output_mode::set_present_size;
 pub use host::{alt_enter, ask_borderless, borderless_status, on_every_report, on_failure, on_frame_thread, on_report};
 pub use hostmem::title_wc_heap;
 pub use titleviews::title_memory_view;

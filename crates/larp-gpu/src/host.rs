@@ -13502,8 +13502,9 @@ impl Meter {
 impl Host {
     /// Shows `shown`, a title texture's host copy, as frame `frame` (saved
     /// if captures are on), with the planes `over` laid over it in their
-    /// order (`crate::planes`); the window's picture has the size of the
-    /// largest of them. The title has handed them to the display, which
+    /// order (`crate::planes`); the window's picture has the size
+    /// `crate::output_mode` picks: the chosen output size, or the largest
+    /// plane's held to the monitor's. The title has handed them to the display, which
     /// on the host is the common layout (`crate::barriers`): the copy and
     /// the draws read them there, bracketed like any of the layer's own at
     /// a submission if they are not. `None` if nothing was shown; else, in
@@ -13540,7 +13541,8 @@ impl Host {
             })
             .collect();
         let own = (desc.Width as u32, desc.Height);
-        let (width, height) = over.iter().fold(own, |(w, h), plane| (w.max(plane.2), h.max(plane.3)));
+        let monitor = title_window().and_then(monitor_size);
+        let (width, height) = crate::output_mode::for_planes(own, over.iter().map(|plane| (plane.2, plane.3)), monitor);
         // The first plane is copied where it has the picture's size and no
         // exposure adjustment is active; otherwise it is drawn through `planes`.
         let whole = own == (width, height)
@@ -13765,31 +13767,7 @@ impl Host {
                 .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"));
             // Also disable ALLOW_TEARING automatically if swap chain exceeds monitor resolution
             // (e.g., 3840x2160 on a 2560x1440@240Hz DSC display) to prevent No Signal on Alt+Enter.
-            let oversized = {
-                use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
-                #[link(name = "user32")]
-                unsafe extern "system" {
-                    fn SetThreadDpiAwarenessContext(context: isize) -> isize;
-                }
-                /// `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2`.
-                const PER_MONITOR: isize = -4;
-                // The monitor in its own pixels, as the swap chain's are, whatever
-                // the process declared of itself (one that declared nothing is told
-                // a monitor scaled by its DPI).
-                let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-                let was = SetThreadDpiAwarenessContext(PER_MONITOR);
-                let known = GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool();
-                if was != 0 {
-                    SetThreadDpiAwarenessContext(was);
-                }
-                if known {
-                    let mw = (mi.rcMonitor.right - mi.rcMonitor.left).max(0) as u32;
-                    let mh = (mi.rcMonitor.bottom - mi.rcMonitor.top).max(0) as u32;
-                    width > mw || height > mh
-                } else {
-                    false
-                }
-            };
+            let oversized = monitor_size(hwnd).is_some_and(|(mw, mh)| width > mw || height > mh);
             OVERSIZED_SWAPCHAIN.store(oversized, Ordering::Relaxed);
             TEARING.store(!no_tearing && !oversized && asked.is_ok() && tearing.as_bool(), Ordering::Relaxed);
             let desc = DXGI_SWAP_CHAIN_DESC1 {
@@ -13911,6 +13889,32 @@ fn title_window() -> Option<HWND> {
 }
 
 /// The window the swap chain shows the picture in; 0 before there is one.
+/// The size of the monitor `hwnd` is on, in its own pixels as the swap chain's are,
+/// whatever the process declared of itself (one that declared nothing is told a monitor
+/// scaled by its DPI).
+fn monitor_size(hwnd: HWND) -> Option<(u32, u32)> {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn SetThreadDpiAwarenessContext(context: isize) -> isize;
+    }
+    /// `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2`.
+    const PER_MONITOR: isize = -4;
+    let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    // SAFETY: plain queries about a window and its monitor; the thread's awareness is put back.
+    let known = unsafe {
+        let was = SetThreadDpiAwarenessContext(PER_MONITOR);
+        let known = GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool();
+        if was != 0 {
+            SetThreadDpiAwarenessContext(was);
+        }
+        known
+    };
+    let mw = (mi.rcMonitor.right - mi.rcMonitor.left).max(0) as u32;
+    let mh = (mi.rcMonitor.bottom - mi.rcMonitor.top).max(0) as u32;
+    (known && mw > 0 && mh > 0).then_some((mw, mh))
+}
+
 static SHOWN_IN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Client-area dimensions (`[width, height]`) of the window the swap chain presents into.
