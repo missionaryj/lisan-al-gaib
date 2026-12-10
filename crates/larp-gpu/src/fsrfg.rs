@@ -598,6 +598,16 @@ impl Context {
     /// `render` at most, with creation `flags` ([`flags`]).
     pub(crate) fn make(size: [u32; 2], format: DXGI_FORMAT, render: [u32; 2], flags: u32) -> Result<Context, String> {
         let api = ffx::api().ok_or("no FidelityFX runtime")?;
+        // A device already removed: FidelityFX's creation reads a null it got back from the
+        // device and the process ends inside it (amd_fidelityfx_framegeneration_dx12.dll+0x2995,
+        // RX 7700 XT, at the first present in the world after a removal there), before the
+        // removal's report (and its device-removed data) is written. The report instead.
+        if let Some(host) = crate::host::host()
+            // SAFETY: a plain query.
+            && unsafe { host.device.GetDeviceRemovedReason() }.is_err()
+        {
+            crate::host::fail(format_args!("FSR frame generation: the context was not made"));
+        }
         // One creation, with the chain made anew for it: the version of the headers, the
         // pinned version if any (`LARP_FSR_FG_VERSION`), the backend.
         let create = |pin: Option<u64>| -> Result<(u32, ffx::Context), String> {
