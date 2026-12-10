@@ -687,6 +687,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         return;
     }
     let _timed = crate::framewaits::call(crate::framewaits::Call::Execute);
+    let _tl = larp_tracy::timeline::span(larp_tracy::timeline::kind::EXECUTE_BEGIN, this as u64, u64::from(count));
     if let Some(host) = crate::host::host() {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
@@ -782,6 +783,7 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     }
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Signal);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Signal);
+    larp_tracy::timeline::ev(larp_tracy::timeline::kind::QUEUE_SIGNAL, fence as u64, value);
     crate::framewaits::signalled(fence as usize, value);
     // A queue that waits signals after what it holds.
     if hold(this, || Held::Signal(fence as usize, value)) {
@@ -808,6 +810,7 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
     }
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Wait);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Wait);
+    larp_tracy::timeline::ev(larp_tracy::timeline::kind::QUEUE_WAIT, fence as u64, value);
     if !this.is_null() {
         let now = crate::fence::value(fence);
         // Whether the title uses this at all (the first calls).
@@ -977,6 +980,7 @@ extern "system" fn present(
     _parameters: *const u8,
 ) -> HRESULT {
     larp_tracy::title_thread_name("title: presents");
+    let _tl = larp_tracy::timeline::span(larp_tracy::timeline::kind::PRESENT_BEGIN, u64::from(planes), 0);
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Present);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Present);
     #[cfg(feature = "diagnostics")]

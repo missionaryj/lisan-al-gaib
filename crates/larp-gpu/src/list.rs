@@ -893,6 +893,9 @@ extern "system" fn list_type(this: This) -> u32 {
 }
 extern "system" fn close(this: This) -> HRESULT {
     let _zone = larp_tracy::zone!("list: close");
+    if larp_tracy::timeline::on() {
+        larp_tracy::timeline::ev(larp_tracy::timeline::kind::LIST_CLOSE, this as u64, larp_tracy::timeline::cycles());
+    }
     if let Some(host) = host_list(this) {
         host.close();
     }
@@ -904,6 +907,9 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     }
     larp_tracy::title_thread_name("title: records lists");
     let _zone = larp_tracy::zone!("list: reset");
+    if larp_tracy::timeline::on() {
+        larp_tracy::timeline::ev(larp_tracy::timeline::kind::LIST_RESET, this as u64, larp_tracy::timeline::cycles());
+    }
     // Every submission of the list has run (submissions are waited for).
     // SAFETY: the title passes one of our lists.
     let uploads = unsafe { &(*this.cast::<List>()).uploads };

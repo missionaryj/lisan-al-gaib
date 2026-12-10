@@ -55,6 +55,7 @@ pub(crate) extern "system" fn create(
 }
 
 fn set_event(event: usize) {
+    larp_tracy::timeline::ev(larp_tracy::timeline::kind::LAYER_SET_EVENT, event as u64, 0);
     // SAFETY: the title passed an event handle.
     unsafe { windows_sys::Win32::System::Threading::SetEvent(event as *mut c_void) };
 }
@@ -81,6 +82,7 @@ pub(crate) fn value(this: This) -> u64 {
 }
 extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c_void) -> HRESULT {
     let _zone = larp_tracy::zone!("fence: SetEventOnCompletion");
+    larp_tracy::timeline::ev(larp_tracy::timeline::kind::FENCE_ASK, event as u64, value);
     let fence = fence(this);
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
     if fence.value.load(Ordering::Acquire) >= value {
@@ -114,6 +116,7 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
 }
 /// Moves the fence to `value` and sets the events that waited for it.
 pub(crate) fn set(this: This, value: u64) {
+    larp_tracy::timeline::ev(larp_tracy::timeline::kind::FENCE_SET, this as u64, value);
     let fence = fence(this);
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
     fence.value.store(value, Ordering::Release);

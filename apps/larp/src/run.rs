@@ -117,6 +117,8 @@ pub fn run(
     }
     let exe_name = exe.file_name().unwrap_or_default().to_string_lossy();
     show(&exe_name, image.bind_imports(&with_dlls, policy)?);
+    crate::timeline_hooks::install(&image);
+    larp_tracy::timeline::init();
     if !execute {
         println!("not executing (pass --execute to start the title)");
         return Ok(());

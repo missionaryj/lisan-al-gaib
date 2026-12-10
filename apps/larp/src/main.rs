@@ -18,6 +18,7 @@ mod pieces;
 mod run;
 mod shader;
 mod subrender;
+mod timeline_hooks;
 mod translate;
 mod ziplogs;
 

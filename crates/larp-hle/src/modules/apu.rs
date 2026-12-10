@@ -339,6 +339,7 @@ pub extern "system" fn XApuEnqueueCommand(
     }
     if id.options & SIGNAL != 0 && !connection.event.is_null() {
         // SAFETY: our event.
+        larp_tracy::timeline::ev(larp_tracy::timeline::kind::LAYER_SET_EVENT, connection.event as u64, 1);
         unsafe { SetEvent(connection.event) };
     }
     S_OK

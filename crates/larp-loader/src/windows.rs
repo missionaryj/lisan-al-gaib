@@ -308,6 +308,29 @@ impl LoadedImage {
         Ok(Some(original))
     }
 
+    /// Puts `hook` in every IAT slot of an import named exactly `symbol`
+    /// (from any DLL), once imports are bound; returns what the first held
+    /// (the function to call on). None if the image has no such import.
+    /// The title must not run yet.
+    pub fn hook_import_exact(&self, symbol: &str, hook: usize) -> Result<Option<usize>> {
+        let rvas: Vec<u32> = self
+            .info
+            .imports
+            .iter()
+            .chain(&self.info.delay_imports)
+            .flat_map(|m| &m.entries)
+            .filter(|e| matches!(&e.symbol, ImportSymbol::Name { name, .. } if name == symbol))
+            .map(|e| e.iat_slot_rva)
+            .collect();
+        let Some(&first) = rvas.first() else { return Ok(None) };
+        let slot = (self.base() + first as usize) as *const u64;
+        // SAFETY: the parser only yields slots inside the image, readable once mapped.
+        let original = unsafe { slot.read_volatile() } as usize;
+        let slots: Vec<(u32, usize)> = rvas.into_iter().map(|rva| (rva, hook)).collect();
+        self.write_slots(&slots)?;
+        Ok(Some(original))
+    }
+
     fn in_code(&self, rva: u32, len: u32) -> Option<bool> {
         const SCN_MEM_EXECUTE: u32 = 0x2000_0000;
         let end = rva.checked_add(len)?;

@@ -629,6 +629,7 @@ unsafe fn kept_at_enqueue(t: &HeapEvents, image: usize, keeping: Keeping) -> Hel
 /// pages are final, and the pages its context retired and still holds
 /// ([`enqueue_pages`]); then the function.
 extern "system" fn enqueueing_lists(batch: usize, b: usize, c: usize) -> u64 {
+    let _tl = larp_tracy::zone!("title: enqueueing_lists");
     // SAFETY: the function as it was.
     let original: extern "system" fn(usize, usize, usize) -> u64 = unsafe { original(ENQUEUE_LISTS) };
     if !heapfeed::on() {
@@ -700,6 +701,7 @@ extern "system" fn kicking(cmdbuf: usize, token: usize, ctx: usize) -> u64 {
 /// In place of `gctx_end_phase_submit(ctx)`: when the context's flag says
 /// it enqueues, as [`kicking`] for its page state; then the function.
 extern "system" fn phase_submitting(ctx: usize) -> u64 {
+    let _tl = larp_tracy::zone!("title: phase_submitting");
     // SAFETY: the function as it was.
     let original: extern "system" fn(usize) -> u64 = unsafe { original(END_PHASE_SUBMIT) };
     if !heapfeed::on() {

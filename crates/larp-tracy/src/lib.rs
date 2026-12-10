@@ -28,6 +28,8 @@
 #[doc(hidden)]
 pub use tracy_client as __client;
 
+pub mod timeline;
+
 /// Whether this build is a Tracy client: code that gathers figures only for
 /// a plot is put under `if larp_tracy::ON`.
 pub const ON: bool = cfg!(feature = "tracy");
@@ -104,6 +106,17 @@ pub struct Location;
 pub struct Zone {
     #[cfg(feature = "tracy")]
     span: Option<tracy_client::Span>,
+    /// The name's address while the timeline records the zone ([`timeline`]), else 0.
+    tl: u64,
+}
+
+impl Drop for Zone {
+    #[inline(always)]
+    fn drop(&mut self) {
+        if self.tl != 0 {
+            timeline::ev(timeline::kind::ZONE_END, self.tl, 0);
+        }
+    }
 }
 
 impl Zone {
@@ -113,7 +126,21 @@ impl Zone {
         Zone {
             #[cfg(feature = "tracy")]
             span: None,
+            tl: 0,
         }
+    }
+
+    /// A zone named `name` on the timeline, if it records now ([`timeline`]).
+    #[inline(always)]
+    pub fn timeline(name: &'static str) -> Zone {
+        if timeline::on() {
+            let tl = name.as_ptr() as u64;
+            timeline::ev(timeline::kind::ZONE_BEGIN, tl, name.len() as u64);
+            let mut zone = Zone::off();
+            zone.tl = tl;
+            return zone;
+        }
+        Zone::off()
     }
 
     /// A zone at `location` if a profiler is connected.
@@ -124,6 +151,7 @@ impl Zone {
             if connected() {
                 return Zone {
                     span: tracy_client::Client::running().map(|c| c.span(location, 0)),
+                    tl: 0,
                 };
             }
         }
@@ -141,6 +169,7 @@ impl Zone {
             if connected() {
                 return Zone {
                     span: tracy_client::Client::running().map(|c| c.span_alloc(Some(name), "", "", 0, 0)),
+                    tl: 0,
                 };
             }
         }
@@ -271,13 +300,13 @@ macro_rules! zone {
 #[macro_export]
 macro_rules! zone {
     ($name:literal) => {
-        $crate::Zone::off()
+        $crate::Zone::timeline($name)
     };
     ($name:literal, $($text:tt)+) => {{
         if false {
             $crate::__unused(format_args!($($text)+));
         }
-        $crate::Zone::off()
+        $crate::Zone::timeline($name)
     }};
 }
 
@@ -298,9 +327,15 @@ macro_rules! zone_fine {
 #[cfg(not(feature = "tracy"))]
 #[macro_export]
 macro_rules! zone_fine {
-    ($($any:tt)+) => {
-        $crate::zone!($($any)+)
+    ($name:literal) => {
+        if $crate::timeline::fine() { $crate::Zone::timeline($name) } else { $crate::Zone::off() }
     };
+    ($name:literal, $($text:tt)+) => {{
+        if false {
+            $crate::__unused(format_args!($($text)+));
+        }
+        if $crate::timeline::fine() { $crate::Zone::timeline($name) } else { $crate::Zone::off() }
+    }};
 }
 
 /// The end of a frame: the main frame mark (the present).
@@ -389,6 +424,7 @@ pub fn __message(text: &str) {
 /// description). For threads the layer starts.
 #[inline(always)]
 pub fn thread_name(name: &str) {
+    timeline::thread_name(name);
     #[cfg(feature = "tracy")]
     if let Some(client) = tracy_client::Client::running() {
         client.set_thread_name(name);
@@ -403,6 +439,15 @@ pub fn thread_name(name: &str) {
 /// on, so a name the title gave its thread stays.
 #[inline(always)]
 pub fn title_thread_name(name: &str) {
+    if timeline::on() {
+        use std::cell::Cell;
+        thread_local! {
+            static NAMED: Cell<bool> = const { Cell::new(false) };
+        }
+        if !NAMED.with(|a| a.replace(true)) {
+            timeline::thread_name(name);
+        }
+    }
     #[cfg(feature = "tracy")]
     {
         use std::cell::Cell;

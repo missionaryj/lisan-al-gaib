@@ -409,6 +409,7 @@ static RUN_PHASES: AtomicUsize = AtomicUsize::new(0);
 /// has had for its own yet), their wait semaphores are made, and the
 /// setters start to run for them too.
 extern "system" fn run_phases(list: usize, b: usize, c: usize, d: usize) -> u64 {
+    let _tl = larp_tracy::zone!("title: run_phases");
     static FIRST: std::sync::Once = std::sync::Once::new();
     FIRST.call_once(|| {
         let Some(live) = LIVE.get() else { return };
