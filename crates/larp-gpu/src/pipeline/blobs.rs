@@ -253,6 +253,34 @@ unsafe extern "C" {
     ) -> i32;
 }
 
+/// Runs `f` inside the same SEH frame as a guarded pipeline creation: a
+/// fault in it (an access violation among others) comes back as
+/// `Err((code, address))` instead of ending the process. For a foreign
+/// call that faults on a removed device ([`crate::fsrfg`]); what the
+/// faulting code had made by then is left behind.
+pub(crate) fn seh_guarded<F: FnOnce() -> R, R>(f: F) -> Result<R, (u32, u64)> {
+    struct Ctx<F, R> {
+        f: Option<F>,
+        out: Option<R>,
+    }
+    unsafe extern "C" fn trampoline<F: FnOnce() -> R, R>(raw: *mut std::ffi::c_void) {
+        // SAFETY: `raw` is the `Ctx` below, alive for the call.
+        let ctx = unsafe { &mut *raw.cast::<Ctx<F, R>>() };
+        if let Some(f) = ctx.f.take() {
+            ctx.out = Some(f());
+        }
+    }
+    let mut ctx = Ctx { f: Some(f), out: None };
+    let mut fault = SehFault { code: 0, access_kind: 0, address: 0, access_address: 0 };
+    // SAFETY: the trampoline runs synchronously inside the guard with a
+    // pointer to `ctx`, which outlives the call.
+    let ok = unsafe { larp_seh_call(trampoline::<F, R>, (&raw mut ctx).cast(), &raw mut fault) };
+    match (ok, ctx.out) {
+        (1, Some(out)) => Ok(out),
+        _ => Err((fault.code, fault.address)),
+    }
+}
+
 /// Whether `Create*PipelineState` calls are wrapped in an MSVC SEH guard
 /// (`LARP_COMPILER_GUARD`: `1`/`on` enables, `0`/`off` disables; default on AMD).
 fn compiler_guard_enabled() -> bool {

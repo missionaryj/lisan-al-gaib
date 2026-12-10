@@ -947,6 +947,7 @@ static FUNCTIONS: Table<24> = {
 };
 
 mod blobs;
+pub(crate) use blobs::seh_guarded;
 mod created;
 pub(crate) mod host;
 mod make;

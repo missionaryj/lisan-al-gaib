@@ -598,15 +598,22 @@ impl Context {
     /// `render` at most, with creation `flags` ([`flags`]).
     pub(crate) fn make(size: [u32; 2], format: DXGI_FORMAT, render: [u32; 2], flags: u32) -> Result<Context, String> {
         let api = ffx::api().ok_or("no FidelityFX runtime")?;
-        // A device already removed: FidelityFX's creation reads a null it got back from the
-        // device and the process ends inside it (amd_fidelityfx_framegeneration_dx12.dll+0x2995,
-        // RX 7700 XT, at the first present in the world after a removal there), before the
-        // removal's report (and its device-removed data) is written. The report instead.
-        if let Some(host) = crate::host::host()
-            // SAFETY: a plain query.
-            && unsafe { host.device.GetDeviceRemovedReason() }.is_err()
-        {
-            crate::host::fail(format_args!("FSR frame generation: the context was not made"));
+        // A device already removed, or being removed: FidelityFX's creation reads a null it got
+        // back from the device and the process ends inside it
+        // (amd_fidelityfx_framegeneration_dx12.dll+0x2995, RX 7700 XT, at the first present in
+        // the world after a removal there), before the removal's report (and its device-removed
+        // data) is written. The report instead.
+        if let Some(host) = crate::host::host() {
+            // The card idle first (`LARP_FG_MAKE_IDLE=0` leaves it out): about 1 start in 6 the
+            // card hung (0x887A0006, no page fault) as the context was made at the first frame in
+            // the world, none in 12 with frame generation off, and none in 15 with DRED's
+            // breadcrumbs, which make each command wait for the one before.
+            if std::env::var("LARP_FG_MAKE_IDLE").map_or(true, |v| v.trim() != "0") {
+                let started = std::time::Instant::now();
+                let idle = host.wait_card_idle(std::time::Duration::from_millis(500));
+                tracing::info!(idle, ms = started.elapsed().as_secs_f64() * 1e3, "FSR frame generation: the card's work waited for before the context is made (LARP_FG_MAKE_IDLE)");
+            }
+            host.fail_if_removing("FSR frame generation: the context was not made");
         }
         // One creation, with the chain made anew for it: the version of the headers, the
         // pinned version if any (`LARP_FSR_FG_VERSION`), the backend.
@@ -625,7 +632,22 @@ impl Context {
             let mut handle: ffx::Context = std::ptr::null_mut();
             // SAFETY: a chain of descriptions that live until the call returns;
             // no allocation callbacks.
-            let result = { let _vt = crate::vramtrace::scope(crate::vramtrace::Site::Ffx); unsafe { (api.create)(&mut handle, &mut desc.header, std::ptr::null()) } };
+            let result = {
+                let _vt = crate::vramtrace::scope(crate::vramtrace::Site::Ffx);
+                // Guarded: the device can start being removed while FidelityFX makes the
+                // context (after the check above), and it then faults on a null it got back.
+                // SAFETY: as unguarded; a fault leaves what it made behind.
+                match crate::pipeline::seh_guarded(|| unsafe { (api.create)(&mut handle, &mut desc.header, std::ptr::null()) }) {
+                    Ok(result) => result,
+                    Err((code, address)) => {
+                        let what = format!("FidelityFX faulted making the frame generation context ({code:#x} at {address:#x})");
+                        if let Some(host) = crate::host::host() {
+                            host.fail_if_removing(&what);
+                        }
+                        return Err(what);
+                    }
+                }
+            };
             Ok((result, handle))
         };
         let pinned = pinned_version();

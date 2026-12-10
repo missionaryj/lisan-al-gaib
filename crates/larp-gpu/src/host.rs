@@ -1929,7 +1929,9 @@ fn create() -> windows::core::Result<Host> {
             if D3D12GetDebugInterface(&mut dred).is_ok()
                 && let Some(dred) = dred
             {
-                dred.SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+                if dred_crumbs() {
+                    dred.SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+                }
                 dred.SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
             }
         }
@@ -2918,6 +2920,20 @@ fn record_twin_copy(
 pub(crate) fn dred_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("LARP_D3D12_DRED").is_some())
+}
+
+/// Whether device-removed data has breadcrumbs (the command each list
+/// stopped at) and the markers that name them: with `LARP_D3D12_DRED` set,
+/// except `LARP_D3D12_DRED=pagefault`, which keeps only the faulting
+/// address and the allocations there. The breadcrumbs' writes after every
+/// command change the card's timing: the removal at world entry on the
+/// RX 7700 XT (about 1 start in 5) did not come in 15 starts with them.
+pub(crate) fn dred_crumbs() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        dred_on()
+            && !std::env::var("LARP_D3D12_DRED").is_ok_and(|v| v.trim().eq_ignore_ascii_case("pagefault"))
+    })
 }
 
 /// Indirect mesh dispatches since the last frame line: the largest group
@@ -10267,6 +10283,88 @@ impl Host {
         None
     }
 
+    /// Waits until the card has run everything sent to the host queues
+    /// and the copy queue so far, or `most` has passed (a queue can be
+    /// behind a wait for a fence the title has not signalled yet). For a
+    /// rare call that makes card objects while work is in flight (the
+    /// frame generation context at the first frame in the world).
+    pub(crate) fn wait_card_idle(&self, most: std::time::Duration) -> bool {
+        // SAFETY: plain creations, signals and waits on our own fence.
+        unsafe {
+            let Ok(fence) = self.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) else {
+                return false;
+            };
+            let queues = [&self.queues[0], &self.queues[1], &self.copy_queue];
+            for (i, q) in queues.iter().enumerate() {
+                if q.Signal(&fence, i as u64 + 1).is_err() {
+                    return false;
+                }
+            }
+            let since = std::time::Instant::now();
+            while fence.GetCompletedValue() < queues.len() as u64 {
+                if since.elapsed() >= most {
+                    return false;
+                }
+                std::thread::sleep(std::time::Duration::from_micros(200));
+            }
+            true
+        }
+    }
+
+    /// Ends the process with the removal report ([`fail`]) if the device
+    /// is removed or being removed. While Windows recovers the card, the
+    /// device's creations already fail with `DXGI_ERROR_DEVICE_REMOVED`
+    /// ("suspended") but `GetDeviceRemovedReason` says nothing for some
+    /// 100 ms (RX 7700 XT, 10 December 2026): so a fence and a small buffer
+    /// are made as probes, and on a failure the reason is waited for (up to
+    /// 3 s), so the report has the device-removed data. For a call that
+    /// would fault on a removed device's nulls, made rarely (a frame
+    /// generation context): the probes cost a creation each.
+    pub(crate) fn fail_if_removing(&self, what: &str) {
+        let removed = || unsafe { self.device.GetDeviceRemovedReason() }.is_err();
+        let removal = |e: &windows::core::Error| {
+            matches!(e.code().0 as u32, 0x887a_0005 | 0x887a_0006 | 0x887a_0007 | 0x887a_0020)
+        };
+        let probes_fail = || {
+            // SAFETY: plain creations, let go at once.
+            let fence = unsafe { self.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) };
+            if fence.as_ref().is_err_and(removal) {
+                return true;
+            }
+            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: 65536,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            let mut buffer: Option<ID3D12Resource> = None;
+            let made = unsafe {
+                self.device.CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    &mut buffer,
+                )
+            };
+            made.as_ref().is_err_and(removal)
+        };
+        if !removed() && !probes_fail() {
+            return;
+        }
+        let since = std::time::Instant::now();
+        while !removed() && since.elapsed() < std::time::Duration::from_secs(3) {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        fail(format_args!("{what} ({} ms after the device's creations failed)", since.elapsed().as_millis()));
+    }
+
     /// With `LARP_D3D12_DRED`: the faulting address and the allocations
     /// it lies in (by the names we give them) or the title memory copy just
     /// below it; for each list that did not finish, the command it stopped
@@ -11079,7 +11177,7 @@ impl HostList {
 
     #[cfg(feature = "diagnostics")]
     fn note(&self, what: impl FnOnce() -> String, range: Option<(u64, u64)>) {
-        if !dred_on() {
+        if !dred_crumbs() {
             crate::capture::op(std::ptr::from_ref(self) as usize, what);
             return;
         }
@@ -11105,7 +11203,7 @@ impl HostList {
     /// command of the layer's own has no marker before it.
     #[cfg(not(feature = "diagnostics"))]
     pub(crate) fn note_program(&self, what: impl FnOnce() -> String) {
-        if dred_on() {
+        if dred_crumbs() {
             self.marker(what(), None);
         }
     }
