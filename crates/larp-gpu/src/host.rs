@@ -700,6 +700,69 @@ pub(crate) fn ram_idle_ms(avail_phys: Option<u64>) -> u64 {
     }
 }
 
+/// The least free physical RAM, in MiB, for making new host copies
+/// (`LARP_HOST_RAM_FLOOR_MB`, default 768; `0` turns the gate off).
+/// Ported from Kelvaroq's 0091 host RAM floor: a run there died
+/// `E_OUTOFMEMORY` with commit still showing 1,682 MB free but only
+/// 147 MB of RAM resident — commit charge is not the resource that ran
+/// out.
+fn host_ram_floor_mb() -> u64 {
+    static FLOOR: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *FLOOR.get_or_init(|| host_ram_floor_from(std::env::var("LARP_HOST_RAM_FLOOR_MB").ok().as_deref()))
+}
+
+/// `LARP_HOST_RAM_FLOOR_MB`'s value: the megabyte count it parses to
+/// (default 768, junk reads as the default).
+fn host_ram_floor_from(value: Option<&str>) -> u64 {
+    value
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(768)
+        .min(1 << 26)
+}
+
+/// Whether new host copies may be made with `avail` bytes of free
+/// physical RAM: always when the floor is off or RAM could not be asked
+/// (an unanswerable host counts as room, as in Kelvaroq's gate).
+fn host_ram_ok_for(avail: Option<u64>, floor_mb: u64) -> bool {
+    floor_mb == 0 || avail.map_or(true, |a| (a >> 20) >= floor_mb)
+}
+
+/// Whether a new host copy may be made now: [`host_ram_ok_for`] at the
+/// run's floor and the RAM available at this moment. Consulted only
+/// where a copy is *optional* (a card-side shadow copy): paths that
+/// return host memory (uploads) are never gated on it.
+pub(crate) fn host_ram_ok() -> bool {
+    host_ram_ok_for(available_physical_ram(), host_ram_floor_mb())
+}
+
+#[cfg(test)]
+mod host_ram_floor_tests {
+    use super::*;
+
+    #[test]
+    fn the_ram_floor_is_a_megabyte_count_with_a_sane_default() {
+        assert_eq!(host_ram_floor_from(None), 768);
+        assert_eq!(host_ram_floor_from(Some("512")), 512);
+        assert_eq!(host_ram_floor_from(Some(" 0 ")), 0);
+        assert_eq!(host_ram_floor_from(Some("soon")), 768);
+    }
+
+    #[test]
+    fn the_measured_death_state_is_not_room() {
+        // 147 MiB resident free with a 768 MiB floor: no new host copies.
+        assert!(!host_ram_ok_for(Some(147 << 20), 768));
+        assert!(host_ram_ok_for(Some(768 << 20), 768));
+        assert!(!host_ram_ok_for(Some((768 << 20) - (1 << 20)), 768));
+    }
+
+    #[test]
+    fn unknown_ram_and_a_zero_floor_count_as_room() {
+        assert!(host_ram_ok_for(None, 768));
+        assert!(host_ram_ok_for(Some(0), 0));
+        assert!(host_ram_ok_for(None, 0));
+    }
+}
+
 /// How many references are held on a host object (its COM count): ours
 /// all, since the host's views and commands hold none. A buffer or texture
 /// with one is held by its owner alone: no descriptor slot keeps it
@@ -1995,6 +2058,18 @@ fn create() -> windows::core::Result<Host> {
         let ids = adapter.as_ref().and_then(|a| a.GetDesc1().ok()).map(|d| (d.VendorId, d.DeviceId));
         let is_amd = ids.is_some_and(|(vendor, _)| vendor == 0x1002);
         larp_shader::emit::set_host_amd(is_amd);
+        // Under Wine (Proton, vkd3d-proton on RADV) an AMD card's lists of `LARP_NO_LIVE_QUADS`
+        // (the default one and the learned one) work around Windows' driver compiler, which is
+        // not there; their form shows coloured spots on lights and glass (issue 632; upstream
+        // larpcity/larp issue 1087 took them off under Wine too). Unset there means off, before
+        // the first translation reads it. Set here, not in larp-shader, so that the shader cache
+        // keys of Windows stay as they were.
+        if is_amd && on_wine() && std::env::var_os("LARP_NO_LIVE_QUADS").is_none() {
+            // (Inside this function's unsafe block: set once while the host device is made, before
+            // any translation reads it, as `pipeline::blobs` sets VKD3D_CONFIG.)
+            std::env::set_var("LARP_NO_LIVE_QUADS", "0");
+            tracing::info!("Wine: the AMD lists of LARP_NO_LIVE_QUADS are off (set LARP_NO_LIVE_QUADS to take them)");
+        }
         // The RX 6000 workarounds (AMD RDNA 2 under Windows): by the card's generation, its PCI
         // device id (`crate::amdgen`), where the table knows it; else by what the driver lacks:
         // byte offset views (`D3D12_OPTIONS22.CreateByteOffsetViewsSupported`, see
@@ -2061,7 +2136,7 @@ fn create() -> windows::core::Result<Host> {
                     .iter()
                     .map(|h| format!("{h:016x}"))
                     .collect::<Vec<_>>(),
-                "host device: AMD GPU detected (AMD workarounds active; NVIDIA unaffected); RX 6000 workarounds (rdna2: an RDNA 2 card by its device id, a card the table does not know by no byte offset views): heap indices read as one value for the wave (LARP_HEAP_FIRST_LANE)"
+                "host device: AMD GPU detected (AMD workarounds active; NVIDIA unaffected); pixel heap indices read as one value for the wave on Windows AMD (LARP_HEAP_FIRST_LANE); RX 6000 workarounds (rdna2: an RDNA 2 card by its device id, a card the table does not know by no byte offset views): LARP_HEAP_NONUNIFORM"
             );
             if crate::amdgen::driver_too_old(generation, byte_offset_views) {
                 tracing::warn!(
@@ -8441,7 +8516,7 @@ impl Host {
                 self.card_sent(crate::queues::GRAPHICS);
                 fence.SetEventOnCompletion(sent, event)?;
                 let _waiting = larp_tracy::zone!("wait: the card (a level read back)");
-                WaitForSingleObject(event, INFINITE);
+                wait_card(event, "a level read back");
                 Ok(())
             })()
         };
@@ -8597,7 +8672,7 @@ impl Host {
                 self.card_sent(crate::queues::GRAPHICS);
                 fence.SetEventOnCompletion(sent, event)?;
                 let waiting = larp_tracy::zone!("wait: the card (card copies fetched)");
-                WaitForSingleObject(event, INFINITE);
+                wait_card(event, "the relay's fetch of card copies");
                 drop(waiting);
                 Ok(after)
             })()
@@ -9996,6 +10071,11 @@ impl Host {
         crate::sparse::send(self);
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
         let card = self.card_before(runs, flown);
+        // Where the card's compare list goes: it is sent in an ExecuteCommandLists call of its
+        // own (below). Promoted to COPY_DEST by an earlier list of the same call, a buffer it
+        // reads as a root SRV is in an invalid state (debug layer id 538), which removes the
+        // device on RDNA 2 right after entering the world (MrEikka/jaxe v2026.12.06.14, GPL-3.0).
+        let check_at = card.as_ref().and_then(|c| c.check.as_ref()).map(|_| lists.len());
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
         }
@@ -10023,6 +10103,14 @@ impl Host {
                     self.behind_fetch();
                     order
                 });
+                // The compare list in a call of its own (see `check_at`).
+                if let Some(at) = check_at
+                    && at > 0
+                    && !ends.contains(&at)
+                {
+                    ends.push(at);
+                    ends.sort_unstable();
+                }
                 // A group that would end with the submission's last list
                 // is the submission itself.
                 ends.retain(|&end| end < lists.len());
@@ -10091,11 +10179,22 @@ impl Host {
                 .zip(firsts.iter().skip(1).chain([&lists.len()]))
                 .map(|(&a, &b)| &lists[a..b])
                 .collect()
+        } else if let Some(at) = check_at
+            && at > 0
+        {
+            vec![&lists[..at], &lists[at..]]
         } else {
             vec![&lists[..]]
         };
+        // The compare list in a call of its own (see `check_at`).
         #[cfg(not(feature = "diagnostics"))]
-        let groups = [&lists[..]];
+        let groups: Vec<&[Option<ID3D12CommandList>]> = if let Some(at) = check_at
+            && at > 0
+        {
+            vec![&lists[..at], &lists[at..]]
+        } else {
+            vec![&lists[..]]
+        };
         crate::submitzones::to(crate::submitzones::Place::Sync);
         submitting(2, runs.len());
         crate::vmcalls::set(crate::vmcalls::Phase::Card);
@@ -12761,9 +12860,40 @@ fn wait_card(event: HANDLE, what: &'static str) {
     }
     #[cfg(not(feature = "diagnostics"))]
     {
-        let _ = what;
-        // SAFETY: an event of ours.
-        unsafe { WaitForSingleObject(event, INFINITE) };
+        // Sasha's stall probe: the same wait, in 1 s slices. After 10 s it
+        // says where the card stands (once); a removed device ends the run.
+        let started = std::time::Instant::now();
+        let mut said = false;
+        loop {
+            // SAFETY: an event of ours.
+            if unsafe { WaitForSingleObject(event, 1000) } != windows::Win32::Foundation::WAIT_TIMEOUT {
+                if said {
+                    tracing::warn!(what, ms = started.elapsed().as_millis() as u64, "card wait: ended after all");
+                }
+                return;
+            }
+            let Some(host) = host() else {
+                continue;
+            };
+            if !said && started.elapsed() >= std::time::Duration::from_secs(10) {
+                said = true;
+                // SAFETY: plain queries.
+                let done = host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
+                let sent = [host.signalled[0].load(Ordering::Acquire), host.signalled[1].load(Ordering::Acquire)];
+                tracing::warn!(
+                    what,
+                    graphics_done = done[0],
+                    compute_done = done[1],
+                    graphics_signalled = sent[0],
+                    compute_signalled = sent[1],
+                    "card wait: not ended after 10 s"
+                );
+            }
+            // SAFETY: a plain query.
+            if unsafe { host.device.GetDeviceRemovedReason() }.is_err() {
+                fail(format_args!("host GPU device removed while {what} waited for the card"));
+            }
+        }
     }
 }
 
@@ -13784,6 +13914,36 @@ impl Host {
                 unread.extend(from);
             }
             crate::barriers::record_textures(list, &read);
+            // Intel's swap chain is told the HUD-less picture's state as a legacy one (COPY_SOURCE) and moves it with
+            // legacy barriers from that state and back, so the picture must be in exactly the COPY_SOURCE layout:
+            // `read` leaves subresources whose layout merely allows a copy (COMMON, GENERIC_READ, the direct queue's)
+            // where they are, and a legacy barrier from a state the texture is not in is undefined (on AMD it can
+            // leave compression metadata wrong). Taken there for the tag and back with `unread`.
+            let exact: Vec<[crate::barriers::Texture; 2]> = if whole && crate::xefg::presents() {
+                shown
+                    .layouts()
+                    .into_iter()
+                    .filter(|&(_, layout)| {
+                        layout != crate::barriers::LAYOUT_COPY_SOURCE
+                            && crate::barriers::holds(layout, crate::barriers::ACCESS_COPY_SOURCE)
+                    })
+                    .map(|(sub, layout)| crate::barriers::around(texture, sub, layout, crate::barriers::ACCESS_COPY_SOURCE))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            if !exact.is_empty() {
+                crate::barriers::record_textures(list, &exact.iter().map(|b| b[0]).collect::<Vec<_>>());
+            }
+            // XeSS frame generation: the frame's inputs, with the picture before the interface planes as the HUD-less
+            // one. Copied whole, that is the game's picture; else it is the back buffer once the first plane is
+            // drawn on it scaled, below, as Intel's swap chain takes no HUD-less picture of another size than its
+            // back buffer (larp-amd issue 339; after Not4Eric's pull request 288).
+            if whole {
+                if let Some(inputs) = crate::xefg::tag(list, texture, D3D12_RESOURCE_STATE_COPY_SOURCE, [width, height]) {
+                    copy.hold(Box::new(inputs));
+                }
+            }
             // The picture: the first plane, then the others over it. With
             // planes drawn, a saved frame is read from the picture.
             let drawn = !whole || !over.is_empty();
@@ -13793,9 +13953,6 @@ impl Host {
                 *state = next;
             };
             if whole {
-                // XeSS frame generation: the frame's inputs, with the picture before the interface planes as the
-                // HUD-less one (same size as the back buffer).
-                crate::xefg::tag(list, texture, D3D12_RESOURCE_STATE_COPY_SOURCE, [width, height]);
                 to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
                 list.CopyResource(&back, texture);
             }
@@ -13803,11 +13960,10 @@ impl Host {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                 if !whole {
                     crate::planes::record(self, list, &back, [width, height], format, texture, format, false);
-                    // XeSS frame generation requires the HUD-less color resource to match the swap chain back buffer
-                    // resolution (`[width, height]`). Now that the first plane is drawn to `back` (before any
-                    // interface planes in `over`), tag `back` here; `RV_ONLY_NOW` snapshots it immediately on `list`
-                    // and restores it to `RENDER_TARGET` for the interface planes that follow.
-                    crate::xefg::tag(list, &back, D3D12_RESOURCE_STATE_RENDER_TARGET, [width, height]);
+                    // Taken now (valid only now), before the interface planes go over it; left as a render target.
+                    if let Some(inputs) = crate::xefg::tag(list, &back, D3D12_RESOURCE_STATE_RENDER_TARGET, [width, height]) {
+                        copy.hold(Box::new(inputs));
+                    }
                 }
                 for plane in &over {
                     crate::planes::record(self, list, &back, [width, height], format, &plane.0.texture, plane.1, true);
@@ -13834,6 +13990,9 @@ impl Host {
             // Diagnostics: rows for the pass recorder's flash detector.
             #[cfg(feature = "diagnostics")]
             let rows = crate::passrec::rows(list, texture, frame);
+            if !exact.is_empty() {
+                crate::barriers::record_textures(list, &exact.iter().map(|b| b[1]).collect::<Vec<_>>());
+            }
             crate::barriers::record_textures(list, &unread);
             list.ResourceBarrier(&[transition(&back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT)]);
             crate::cardzones::layer_close(list);
@@ -14206,7 +14365,9 @@ impl Host {
         Some([own.Budget, own.CurrentUsage, shared.Budget, shared.CurrentUsage])
     }
 
-    /// The host adapter's dedicated video memory in bytes (0 if unknown).
+    /// The host adapter's dedicated video memory in bytes (its physical
+    /// size), or 0 where it cannot be asked. Unlike [`Self::video_memory`]'s
+    /// budget this does not move with other processes or `--card-budget`.
     pub(crate) fn adapter_memory(&self) -> u64 {
         self.adapter
             .as_ref()
@@ -14672,28 +14833,67 @@ fn fault_in(va: u64, (start, bytes): (u64, u64)) -> String {
     }
 }
 
-/// The commands that may have been running where a list stopped at
-/// command `done`: those between the barriers around it (work between
-/// barriers overlaps on the GPU), by kind, and what the markers just
-/// before them say (`HostList::note_op`, `HostList::note_program`: with
-/// device-removed data on).
-fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], done: usize) -> String {
-    let barrier = |op: &D3D12_AUTO_BREADCRUMB_OP| {
-        *op == D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER || *op == D3D12_AUTO_BREADCRUMB_OP_BARRIER
+fn is_breadcrumb_barrier(op: &D3D12_AUTO_BREADCRUMB_OP) -> bool {
+    *op == D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER || *op == D3D12_AUTO_BREADCRUMB_OP_BARRIER
+}
+
+fn marker_pixel_hash(marker: &str) -> Option<u64> {
+    let at = marker.find("pixel ")?;
+    let hex = marker.get(at + 6..at + 22)?;
+    u64::from_str_radix(hex, 16).ok()
+}
+
+/// Pure core of [`in_flight`]: formats the in-flight command window around `done`
+/// and returns the unique pixel program hashes to record for `shader_cache::learn_from_removal`.
+///
+/// Both legacy (`RESOURCEBARRIER`, op 15) and Enhanced (`BARRIER`, op 45) barriers delimit the
+/// window. When DRED stops directly on a barrier, `before`/`after` span the full consecutive
+/// barrier run before choosing the surrounding boundaries, display starts from `before` (skipping
+/// sibling markerless barriers in the run so long runs cannot exhaust the 12-command cap), and
+/// unique pixel programs in that shown window are collected since the barrier itself carries no
+/// marker.
+fn in_flight_report(
+    history: &[D3D12_AUTO_BREADCRUMB_OP],
+    markers: &[(u32, String)],
+    done: usize,
+) -> (String, Vec<u64>) {
+    let done = done.min(history.len());
+    let stopped_on_barrier = history.get(done).is_some_and(is_breadcrumb_barrier);
+    let before = if stopped_on_barrier {
+        let mut prev = done;
+        while prev > 0 && is_breadcrumb_barrier(&history[prev - 1]) {
+            prev -= 1;
+        }
+        prev
+    } else {
+        done
     };
-    let from = history[..done].iter().rposition(barrier).map_or(0, |b| b + 1);
-    let to = history[done..]
+    let from = history[..before].iter().rposition(is_breadcrumb_barrier).map_or(0, |b| b + 1);
+    let after = if stopped_on_barrier {
+        let mut next = done + 1;
+        while history.get(next).is_some_and(is_breadcrumb_barrier) {
+            next += 1;
+        }
+        next
+    } else {
+        done
+    };
+    let to = history[after..]
         .iter()
-        .position(barrier)
-        .map_or(history.len(), |b| (done + b).max(done + 1));
+        .position(is_breadcrumb_barrier)
+        .map_or(history.len(), |b| (after + b).max(done.saturating_add(1).min(history.len())));
     let mut text = format!(", commands {from}..{to} between its barriers:");
+    let mut pixels = Vec::new();
     let mut shown = 0;
-    // From just before the command the GPU had not finished: the first
-    // twelve after the barrier named draws long done when a list of 79
-    // mesh draws stopped at its 45th.
-    for i in from.max(done.saturating_sub(4))..to {
+    // From just before the command (or consecutive barrier run) the GPU had not finished:
+    // the first twelve after the barrier named draws long done when a list of 79 mesh draws
+    // stopped at its 45th.
+    for i in from.max(before.saturating_sub(4))..to {
         let op = history[i];
-        if op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER || shown == 12 {
+        if op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER
+            || (is_breadcrumb_barrier(&op) && i != done)
+            || shown == 12
+        {
             continue;
         }
         shown += 1;
@@ -14704,14 +14904,27 @@ fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], do
             .map_or("no marker", |(_, s)| s.as_str());
         text.push_str(&format!("; command {i} (op {}): {marker}", op.0));
         // The pixel program of the command the list stopped at, for the learned list
-        // (`shader_cache::learn_from_removal`).
-        if i == done
-            && let Some(at) = marker.find("pixel ")
-            && let Some(hex) = marker.get(at + 6..at + 22)
-            && let Ok(h) = u64::from_str_radix(hex, 16)
+        // (`shader_cache::learn_from_removal`). When DRED stops on a markerless barrier,
+        // collect the unique pixel programs in the shown window around that barrier instead.
+        if (i == done || stopped_on_barrier)
+            && let Some(h) = marker_pixel_hash(marker)
+            && !pixels.contains(&h)
         {
-            STOPPED_PIXEL_PROGRAMS.lock().unwrap_or_else(|e| e.into_inner()).push(h);
+            pixels.push(h);
         }
+    }
+    (text, pixels)
+}
+
+/// The commands that may have been running where a list stopped at
+/// command `done`: those between the barriers around it (work between
+/// barriers overlaps on the GPU), by kind, and what the markers just
+/// before them say (`HostList::note_op`, `HostList::note_program`: with
+/// device-removed data on).
+fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], done: usize) -> String {
+    let (text, pixels) = in_flight_report(history, markers, done);
+    if !pixels.is_empty() {
+        STOPPED_PIXEL_PROGRAMS.lock().unwrap_or_else(|e| e.into_inner()).extend(pixels);
     }
     text
 }
@@ -14719,6 +14932,161 @@ fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], do
 /// The pixel programs of the commands lists stopped at, gathered by [`in_flight`] while a
 /// device removal is reported.
 static STOPPED_PIXEL_PROGRAMS: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+mod in_flight_tests {
+    use super::*;
+
+    #[test]
+    fn enhanced_barrier_bounds_draw_window_and_records_only_stopped_pixel() {
+        let history = [
+            D3D12_AUTO_BREADCRUMB_OP_SETMARKER,       // 0
+            D3D12_AUTO_BREADCRUMB_OP_DRAWINSTANCED,   // 1: before first op 45
+            D3D12_AUTO_BREADCRUMB_OP_BARRIER,         // 2: op 45
+            D3D12_AUTO_BREADCRUMB_OP_SETMARKER,       // 3
+            D3D12_AUTO_BREADCRUMB_OP_DRAWINSTANCED,   // 4: same window, before done
+            D3D12_AUTO_BREADCRUMB_OP_SETMARKER,       // 5
+            D3D12_AUTO_BREADCRUMB_OP_DISPATCHMESH,    // 6: done
+            D3D12_AUTO_BREADCRUMB_OP_SETMARKER,       // 7
+            D3D12_AUTO_BREADCRUMB_OP_DISPATCHMESH,    // 8: same window, after done
+            D3D12_AUTO_BREADCRUMB_OP_BARRIER,         // 9: op 45
+            D3D12_AUTO_BREADCRUMB_OP_SETMARKER,       // 10
+            D3D12_AUTO_BREADCRUMB_OP_DRAWINSTANCED,   // 11: after second op 45
+        ];
+        let markers = vec![
+            (0, "draw [vertex 1111111111111111, pixel aaaaaaaaaaaaaaaa]".to_owned()),
+            (3, "draw [vertex 1111111111111111, pixel bbbbbbbbbbbbbbbb]".to_owned()),
+            (5, "mesh [mesh 4cc64e0e379e2541, pixel 35dff73759428365]".to_owned()),
+            (7, "mesh [mesh 06a8af4c912176a2, pixel d36148c34da53e8c]".to_owned()),
+            (10, "draw [vertex 1111111111111111, pixel cccccccccccccccc]".to_owned()),
+        ];
+
+        let (text, pixels) = in_flight_report(&history, &markers, 6);
+        assert!(text.starts_with(", commands 3..9 between its barriers:"), "{text}");
+        assert!(!text.contains("aaaaaaaaaaaaaaaa"), "leaked before op 45: {text}");
+        assert!(text.contains("bbbbbbbbbbbbbbbb"), "missing sibling draw: {text}");
+        assert!(text.contains("35dff73759428365"), "missing stopped draw: {text}");
+        assert!(text.contains("d36148c34da53e8c"), "missing post-done draw: {text}");
+        assert!(!text.contains("cccccccccccccccc"), "leaked past op 45: {text}");
+        assert_eq!(pixels, vec![0x35df_f737_5942_8365]);
+    }
+
+    #[test]
+    fn stop_on_enhanced_barrier_exposes_adjacent_draws_and_deduplicates_learned_pixels() {
+        let history = [
+            D3D12_AUTO_BREADCRUMB_OP_SETMARKER,            // 0
+            D3D12_AUTO_BREADCRUMB_OP_DRAWINSTANCED,        // 1
+            D3D12_AUTO_BREADCRUMB_OP_SETMARKER,            // 2
+            D3D12_AUTO_BREADCRUMB_OP_DISPATCH,             // 3
+            D3D12_AUTO_BREADCRUMB_OP_BARRIER,              // 4: done (op 45)
+            D3D12_AUTO_BREADCRUMB_OP_SETMARKER,            // 5
+            D3D12_AUTO_BREADCRUMB_OP_DRAWINDEXEDINSTANCED, // 6
+            D3D12_AUTO_BREADCRUMB_OP_SETMARKER,            // 7
+            D3D12_AUTO_BREADCRUMB_OP_DISPATCHMESH,         // 8
+            D3D12_AUTO_BREADCRUMB_OP_SETMARKER,            // 9
+            D3D12_AUTO_BREADCRUMB_OP_DISPATCHMESH,         // 10 (repeat pixel)
+            D3D12_AUTO_BREADCRUMB_OP_BARRIER,              // 11: next op 45 stops window
+            D3D12_AUTO_BREADCRUMB_OP_SETMARKER,            // 12
+            D3D12_AUTO_BREADCRUMB_OP_DRAWINSTANCED,        // 13: beyond next op 45
+        ];
+        let markers = vec![
+            (0, "draw [vertex 8157a974717876a9, pixel 3ded230430ee2590]".to_owned()),
+            (2, "dispatch [compute 5c6224a6bc3a4066]".to_owned()),
+            (5, "indexed [vertex ed734c953c0eac78, pixel 5b224bc191a49362]".to_owned()),
+            (7, "mesh [mesh 4cc64e0e379e2541, pixel 35dff73759428365]".to_owned()),
+            (9, "mesh [mesh 4cc64e0e379e2541, pixel 35dff73759428365]".to_owned()),
+            (12, "draw [vertex 1111111111111111, pixel deadbeefdeadbeef]".to_owned()),
+        ];
+
+        let (text, pixels) = in_flight_report(&history, &markers, 4);
+        assert!(text.starts_with(", commands 0..11 between its barriers:"), "{text}");
+        assert!(text.contains("command 1 (op 3): draw [vertex 8157a974717876a9, pixel 3ded230430ee2590]"), "{text}");
+        assert!(text.contains("command 4 (op 45): no marker"), "{text}");
+        assert!(text.contains("command 6 (op 4): indexed [vertex ed734c953c0eac78, pixel 5b224bc191a49362]"), "{text}");
+        assert!(text.contains("command 8 (op 42): mesh [mesh 4cc64e0e379e2541, pixel 35dff73759428365]"), "{text}");
+        assert!(!text.contains("deadbeefdeadbeef"), "leaked past second barrier: {text}");
+        assert_eq!(
+            pixels,
+            vec![0x3ded_2304_30ee_2590, 0x5b22_4bc1_91a4_9362, 0x35df_f737_5942_8365]
+        );
+    }
+
+    #[test]
+    fn consecutive_and_trailing_barriers_do_not_hide_work_or_panic() {
+        let consecutive = [
+            D3D12_AUTO_BREADCRUMB_OP_BARRIER,         // 0: done
+            D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER, // 1: consecutive barrier
+            D3D12_AUTO_BREADCRUMB_OP_SETMARKER,       // 2
+            D3D12_AUTO_BREADCRUMB_OP_DISPATCHMESH,    // 3
+            D3D12_AUTO_BREADCRUMB_OP_BARRIER,         // 4
+        ];
+        let markers = vec![(2, "mesh [mesh 06a8af4c912176a2, pixel d36148c34da53e8c]".to_owned())];
+        let (text, pixels) = in_flight_report(&consecutive, &markers, 0);
+        assert!(text.starts_with(", commands 0..4 between its barriers:"), "{text}");
+        assert!(text.contains("d36148c34da53e8c"), "{text}");
+        assert_eq!(pixels, vec![0xd361_48c3_4da5_3e8c]);
+
+        let trailing = [
+            D3D12_AUTO_BREADCRUMB_OP_SETMARKER,
+            D3D12_AUTO_BREADCRUMB_OP_DRAWINSTANCED,
+            D3D12_AUTO_BREADCRUMB_OP_BARRIER,
+        ];
+        let trailing_markers = vec![(0, "draw [vertex 1111111111111111, pixel 3ded230430ee2590]".to_owned())];
+        let (text, pixels) = in_flight_report(&trailing, &trailing_markers, 2);
+        assert!(text.starts_with(", commands 0..3 between its barriers:"), "{text}");
+        assert!(text.contains("3ded230430ee2590"), "{text}");
+        assert_eq!(pixels, vec![0x3ded_2304_30ee_2590]);
+    }
+
+    #[test]
+    fn consecutive_trailing_barriers_preserve_preceding_draw() {
+        let history = [
+            D3D12_AUTO_BREADCRUMB_OP_SETMARKER,       // 0
+            D3D12_AUTO_BREADCRUMB_OP_DRAWINSTANCED,   // 1
+            D3D12_AUTO_BREADCRUMB_OP_BARRIER,         // 2
+            D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER, // 3: second consecutive trailing barrier
+        ];
+        let markers = vec![(0, "draw [vertex 1111111111111111, pixel 3ded230430ee2590]".to_owned())];
+
+        for done in [2, 3] {
+            let (text, pixels) = in_flight_report(&history, &markers, done);
+            assert!(text.starts_with(", commands 0..4 between its barriers:"), "done={done}: {text}");
+            assert!(text.contains("command 1 (op 3): draw [vertex 1111111111111111, pixel 3ded230430ee2590]"), "done={done}: {text}");
+            assert_eq!(pixels, vec![0x3ded_2304_30ee_2590], "done={done}");
+        }
+    }
+
+    #[test]
+    fn long_consecutive_barrier_run_keeps_preceding_stopped_and_following_draws() {
+        let mut history = vec![
+            D3D12_AUTO_BREADCRUMB_OP_SETMARKER,     // 0
+            D3D12_AUTO_BREADCRUMB_OP_DRAWINSTANCED, // 1: before barrier run
+        ];
+        history.extend(std::iter::repeat_n(D3D12_AUTO_BREADCRUMB_OP_BARRIER, 14)); // 2..16
+        history.push(D3D12_AUTO_BREADCRUMB_OP_SETMARKER); // 16
+        history.push(D3D12_AUTO_BREADCRUMB_OP_DISPATCHMESH); // 17: after barrier run
+        history.push(D3D12_AUTO_BREADCRUMB_OP_BARRIER); // 18: next boundary
+        let markers = vec![
+            (0, "draw [vertex 1111111111111111, pixel 3ded230430ee2590]".to_owned()),
+            (16, "mesh [mesh 06a8af4c912176a2, pixel d36148c34da53e8c]".to_owned()),
+        ];
+
+        // Stop on the final barrier of the 14-barrier run: neither before.saturating_sub(4) nor
+        // the 12-command display cap should hide the preceding draw, done itself, or the following draw.
+        let (text, pixels) = in_flight_report(&history, &markers, 15);
+        assert!(text.starts_with(", commands 0..18 between its barriers:"), "{text}");
+        assert!(text.contains("command 1 (op 3): draw [vertex 1111111111111111, pixel 3ded230430ee2590]"), "{text}");
+        assert!(text.contains("command 15 (op 45): no marker"), "{text}");
+        assert!(text.contains("command 17 (op 42): mesh [mesh 06a8af4c912176a2, pixel d36148c34da53e8c]"), "{text}");
+        assert_eq!(pixels, vec![0x3ded_2304_30ee_2590, 0xd361_48c3_4da5_3e8c]);
+
+        // Stopping on a draw immediately after a barrier must not walk backward across the barrier.
+        let (after_text, after_pixels) = in_flight_report(&history, &markers, 17);
+        assert!(after_text.starts_with(", commands 16..18 between its barriers:"), "{after_text}");
+        assert!(!after_text.contains("3ded230430ee2590"), "leaked across barrier: {after_text}");
+        assert_eq!(after_pixels, vec![0xd361_48c3_4da5_3e8c]);
+    }
+}
 
 pub(crate) fn transition(
     resource: &ID3D12Resource,
