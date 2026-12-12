@@ -24,13 +24,10 @@ targets the reference machine:
 
 ## What's different from larp-amd
 
-Based on larp-amd 4.6.1 (merged 11 December 2026: FSR frame generation flicker,
-the tile-mapping race, XeSS frame generation, saves, AZERTY, ultrawide output and
-the RX 9000 compiler-crash fixes), on top of 4.5.1 and its 4.5.2 hotfix
-([larp-amd#448](https://github.com/iceboerg00/larp-amd/pull/448)). Where lisan al
-gaib chose otherwise it keeps its own default: one pipeline worker per logical
-processor instead of 4.6's eight on AMD, every pixel program in the safer form on
-AMD instead of the five-program list, and `LARP_AMD_WIDEN`'s listed programs.
+Based on larp-amd 4.5.1 with its 4.5.2 hotfix merged ahead of release
+([larp-amd#448](https://github.com/iceboerg00/larp-amd/pull/448): the RX 9000
+pipeline-build crash, the explosion GPU hang, video memory left behind after a
+render-resolution or upscaler change, and other crash fixes).
 
 | Change | Effect on the reference machine | Status |
 |---|---|---|

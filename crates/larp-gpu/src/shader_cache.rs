@@ -277,12 +277,7 @@ pub(crate) fn learn_from_removal(programs: &[u64]) {
         .lines()
         .filter_map(|l| u64::from_str_radix(l.trim(), 16).ok())
         .collect();
-    let mut new = Vec::new();
-    for &h in programs {
-        if !known.contains(&h) && !new.contains(&h) {
-            new.push(h);
-        }
-    }
+    let new: Vec<u64> = programs.iter().copied().filter(|h| !known.contains(h)).collect();
     if new.is_empty() {
         return;
     }

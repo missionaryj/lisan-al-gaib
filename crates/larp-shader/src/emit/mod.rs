@@ -527,21 +527,13 @@ pub fn differs_by_diagnostics(container: &[u8]) -> bool {
 /// The pixel programs device-removed reports name (two from larp's issue 353, one from
 /// larp-amd's issue 119 on an RX 6600), in order: what `LARP_NO_LIVE_QUADS=list` takes on an
 /// AMD host, with the learned ones ([`NoLiveQuads::List`], upstream larp-amd's default).
-/// larp-amd 4.6 added two learned on players' PCs: 35dff73759428365 (RX 9000, larp-amd issues
-/// 476 and 479) and b37565055f2f7d3b (RX 7000, issues 493 and 526).
 ///
 /// Unset, an AMD host takes every such program ([`NoLiveQuads::ByHost`]). Upstream measured
 /// AMD's driver compiler taking hours on a first start for all of them (6 December 2026); on
 /// an RX 7700 XT with driver 32.0.32029 the other form compiled no slower (7 December 2026:
 /// 300 programs in 20.6 s against 22.7 s in the first form), and with every one in the other
 /// form the page faults stopped there as on the RX 6950 XT.
-const DEFAULT_NO_LIVE_QUADS: [u64; 5] = [
-    0x35df_f737_5942_8365,
-    0x43fc_2af1_f709_20f1,
-    0x59b1_ba49_4f18_c894,
-    0xb375_6505_5f2f_7d3b,
-    0xc10e_7d95_d826_6d2a,
-];
+const DEFAULT_NO_LIVE_QUADS: [u64; 3] = [0x43fc_2af1_f709_20f1, 0x59b1_ba49_4f18_c894, 0xc10e_7d95_d826_6d2a];
 
 /// Pixel programs an earlier run on this PC removed the device at (the program of the
 /// command a list stopped at, from device-removed data: `larp_gpu`'s learned list in the
@@ -1221,11 +1213,9 @@ fn corner_index_mask() -> u32 {
 /// `n + 32` of a console wave: a host wave of 32 holds all 64, and a ballot, a reduction, a
 /// first-lane read is the console wave's without anything crossing between host waves.
 ///
-/// For a thread group of whole console waves (each is a host wave of the group's
-/// `threads / 2` host threads). Group memory is read and written by each of a thread's two
-/// lanes for itself, first lane first, as the console wave's lanes do at one instruction;
-/// the group's barriers are met by every host thread as often as by every console thread
-/// (none inside a per-lane branch: the rewrite refuses those).
+/// For a thread group of whole console waves that uses no group memory (the console waves of
+/// a group then share nothing; each is a host wave of the group's `threads / 2` host
+/// threads).
 fn lane_pairs(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<(HostShader, Option<u32>), ShaderError> {
     let per_lane = structure::structure(p)?;
     let wide: std::collections::HashSet<usize> =
@@ -1583,14 +1573,8 @@ mod no_live_quads_tests {
         assert_eq!(key(None, true).as_deref(), Some("all"));
         assert_eq!(key(Some("ALL"), false).as_deref(), Some("all"));
         assert_eq!(key(Some("1"), true), key(None, true));
-        assert_eq!(
-            key(Some("list"), true).as_deref(),
-            Some("35dff73759428365,43fc2af1f70920f1,59b1ba494f18c894,b37565055f2f7d3b,c10e7d95d8266d2a")
-        );
-        assert_eq!(
-            key(Some("c10e7d95d8266d2a,b37565055f2f7d3b,59b1ba494f18c894,43fc2af1f70920f1,35dff73759428365"), false),
-            key(Some("list"), true)
-        );
+        assert_eq!(key(Some("list"), true).as_deref(), Some("43fc2af1f70920f1,59b1ba494f18c894,c10e7d95d8266d2a"));
+        assert_eq!(key(Some("c10e7d95d8266d2a,59b1ba494f18c894,43fc2af1f70920f1"), false), key(Some("list"), true));
         assert_eq!(key(Some("list"), false), None);
         // A list is keyed by its programs, however it is written.
         let list = key(Some("c10e7d95d8266d2a,43fc2af1f70920f1"), true);
